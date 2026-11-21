@@ -5,37 +5,61 @@
 (function (global) {
   'use strict';
 
-  async function get(key) {
+  function get(key) {
     try {
-      if (global.electronAPI && global.electronAPI.getData) {
-        var raw = await global.electronAPI.getData(key);
-        if (raw == null || raw === '') return null;
-        return typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (global.electronAPI && typeof global.electronAPI.getData === 'function') {
+        return Promise.resolve(global.electronAPI.getData(key)).then(
+          function (raw) {
+            if (raw == null || raw === '') return null;
+            return typeof raw === 'string' ? JSON.parse(raw) : raw;
+          },
+          function (err) {
+            console.warn('[BetterHeyboxChat] storage.get failed:', key, err);
+            return null;
+          },
+        ).catch(function (err) {
+          console.warn('[BetterHeyboxChat] storage.get failed:', key, err);
+          return null;
+        });
       }
       var ls = global.localStorage.getItem(key);
-      return ls ? JSON.parse(ls) : null;
+      return Promise.resolve(ls ? JSON.parse(ls) : null);
     } catch (err) {
       console.warn('[BetterHeyboxChat] storage.get failed:', key, err);
-      return null;
+      return Promise.resolve(null);
     }
   }
 
-  async function set(key, value) {
-    var json = JSON.stringify(value);
-    if (global.electronAPI && global.electronAPI.setData) {
-      await global.electronAPI.setData(key, json);
-      return;
+  function set(key, value) {
+    try {
+      var json = JSON.stringify(value);
+      if (global.electronAPI && typeof global.electronAPI.setData === 'function') {
+        return Promise.resolve(global.electronAPI.setData(key, json)).then(function () {
+          return undefined;
+        });
+      }
+      global.localStorage.setItem(key, json);
+      return Promise.resolve();
+    } catch (err) {
+      console.warn('[BetterHeyboxChat] storage.set failed:', key, err);
+      return Promise.reject(err);
     }
-    global.localStorage.setItem(key, json);
   }
 
-  async function del(key) {
-    if (global.electronAPI && global.electronAPI.delData) {
-      await global.electronAPI.delData(key);
-      return;
+  function del(key) {
+    try {
+      if (global.electronAPI && typeof global.electronAPI.delData === 'function') {
+        return Promise.resolve(global.electronAPI.delData(key)).then(function () {
+          return undefined;
+        });
+      }
+      global.localStorage.removeItem(key);
+      return Promise.resolve();
+    } catch (err) {
+      console.warn('[BetterHeyboxChat] storage.del failed:', key, err);
+      return Promise.reject(err);
     }
-    global.localStorage.removeItem(key);
   }
 
   global.BHChatStorage = { get: get, set: set, del: del };
-})(window);
+})(typeof window !== 'undefined' ? window : this);

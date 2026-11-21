@@ -19,6 +19,7 @@ var PROCESS_QUERY_INFORMATION = 0x0400;
 var appliedAtBoot = null;
 var lastTrim = null;
 var lastTrimAt = 0;
+var trimInFlight = null;
 
 function normalizeMode(mode) {
   var text = String(mode || 'A').toUpperCase();
@@ -204,7 +205,84 @@ function findShell() {
   return candidates;
 }
 
+function runPowerShell(script) {
+  var shells = findShell();
+
+  function runWith(cmd) {
+    return new Promise(function (resolve) {
+      var settled = false;
+      function done(val) {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      }
+      var child;
+      try {
+        child = spawn(cmd, ['-NoProfile', '-NonInteractive', '-Command', script], {
+          windowsHide: true,
+        });
+      } catch (err) {
+        done({ ok: false, error: String(err && err.message ? err.message : err) });
+        return;
+      }
+      var out = '';
+      var timedOut = false;
+      var timer = setTimeout(function () {
+        timedOut = true;
+        try {
+          child.kill();
+        } catch (err) {}
+      }, 12000);
+      if (child.stdout) {
+        child.stdout.on('data', function (buf) {
+          out += String(buf);
+        });
+      }
+      child.on('error', function (err) {
+        clearTimeout(timer);
+        done({ ok: false, error: String(err && err.message ? err.message : err) });
+      });
+      child.on('close', function (code) {
+        clearTimeout(timer);
+        if (timedOut) {
+          done({ ok: false, error: 'timeout' });
+          return;
+        }
+        var trimmed = parseInt(String(out).trim(), 10);
+        if (!isFinite(trimmed)) trimmed = 0;
+        done({
+          ok: code === 0 && trimmed > 0,
+          trimmed: trimmed,
+          exit: code,
+          error: code === 0 ? (trimmed > 0 ? '' : 'trim-failed') : 'exit-' + code,
+        });
+      });
+    });
+  }
+
+  var lastFailure = null;
+  function tryNext(i) {
+    if (i >= shells.length) {
+      return Promise.resolve(
+        lastFailure || { ok: false, error: 'no-shell', trimmed: 0 },
+      );
+    }
+    return runWith(shells[i]).then(function (result) {
+      if (result && result.ok) {
+        return result;
+      }
+      lastFailure = result;
+      return tryNext(i + 1);
+    });
+  }
+
+  return tryNext(0);
+}
+
 function emptyWorkingSet(pids) {
+  if (trimInFlight) {
+    return trimInFlight;
+  }
   var now = Date.now();
   if (lastTrimAt && now - lastTrimAt < TRIM_INTERVAL_MS) {
     lastTrim = { at: lastTrimAt, ok: false, skipped: 'rate-limit', trimmed: 0 };
@@ -246,73 +324,26 @@ function emptyWorkingSet(pids) {
     'Write-Output $n',
   ].join('\n');
 
-  function runWith(cmd) {
-    return new Promise(function (resolve) {
-      var child;
-      try {
-        child = spawn(cmd, ['-NoProfile', '-NonInteractive', '-Command', script], {
-          windowsHide: true,
-        });
-      } catch (err) {
-        resolve({ ok: false, error: String(err && err.message ? err.message : err) });
-        return;
-      }
-      var out = '';
-      var timedOut = false;
-      var timer = setTimeout(function () {
-        timedOut = true;
-        try {
-          child.kill();
-        } catch (err) {}
-      }, 12000);
-      child.stdout.on('data', function (buf) {
-        out += String(buf);
-      });
-      child.on('error', function (err) {
-        clearTimeout(timer);
-        resolve({ ok: false, error: String(err && err.message ? err.message : err) });
-      });
-      child.on('close', function (code) {
-        clearTimeout(timer);
-        if (timedOut) {
-          resolve({ ok: false, error: 'timeout' });
-          return;
-        }
-        var trimmed = parseInt(String(out).trim(), 10);
-        if (!isFinite(trimmed)) trimmed = 0;
-        resolve({ ok: code === 0 && trimmed > 0, trimmed: trimmed, exit: code });
-      });
-    });
-  }
-
-  var shells = findShell();
-  function tryNext(i) {
-    if (i >= shells.length) {
-      lastTrimAt = Date.now();
-      lastTrim = { at: lastTrimAt, ok: false, error: 'no-shell', trimmed: 0 };
-      return Promise.resolve(lastTrim);
-    }
-    return runWith(shells[i]).then(function (result) {
+  trimInFlight = runPowerShell(script)
+    .then(function (result) {
       if (result && result.ok) {
         lastTrimAt = Date.now();
         lastTrim = { at: lastTrimAt, ok: true, trimmed: result.trimmed };
         return lastTrim;
       }
-      if (result && result.error && /ENOENT|not found|不是内部/i.test(String(result.error))) {
-        return tryNext(i + 1);
-      }
-      lastTrimAt = Date.now();
       lastTrim = {
-        at: lastTrimAt,
+        at: Date.now(),
         ok: false,
         error: result && result.error ? result.error : 'trim-failed',
         trimmed: result && result.trimmed ? result.trimmed : 0,
       };
       return lastTrim;
+    })
+    .finally(function () {
+      trimInFlight = null;
     });
-  }
 
-  return tryNext(0);
+  return trimInFlight;
 }
 
 function collectAppMemory(mod) {

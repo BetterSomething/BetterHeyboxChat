@@ -39,7 +39,7 @@
     'timing_msg_list',
   ];
 
-  // 起始为空：全部靠特征探测填。探测不到时运行时的调用点各自有兜底，不会因此不可用。
+  // 起始为空：全部靠特征探测并验证导出结构后填入。探测不到时运行时的调用点各自有兜底。
   var MODULE_MAP = {
     SETTINGS_BLOCKS: '',
     USER_CONFIG: '',
@@ -48,12 +48,32 @@
   };
 
   window.__bhchat_module_map__ = MODULE_MAP;
-  var pendingPanelId = '';
+  var pendingPanelId = null;
+  var mountedSettingsCount = 0;
 
-  function hSwitch(h, on) {
-    return h('span', { class: { 'bhchat-switch': true, on: !!on } }, [
-      h('span', { class: 'bhchat-switch-core' }),
-    ]);
+  function hSwitch(h, on, onClick) {
+    var data = { class: { 'bhchat-switch': true, on: !!on } };
+    if (typeof onClick === 'function') {
+      data.attrs = {
+        role: 'switch',
+        tabindex: '0',
+        'aria-checked': on ? 'true' : 'false',
+      };
+      data.on = {
+        click: function (e) {
+          if (e && e.stopPropagation) e.stopPropagation();
+          onClick(e);
+        },
+        keydown: function (e) {
+          if (e && (e.key === 'Enter' || e.key === ' ')) {
+            if (e.preventDefault) e.preventDefault();
+            if (e.stopPropagation) e.stopPropagation();
+            onClick(e);
+          }
+        },
+      };
+    }
+    return h('span', data, [h('span', { class: 'bhchat-switch-core' })]);
   }
 
   function hSelect(h, value, options, onChange) {
@@ -180,31 +200,51 @@
       },
       computed: {
         frameworkVersion: function () {
-          return (window.BHChat && window.BHChat.version) || (typeof BHC_BUILD !== 'undefined' && BHC_BUILD && BHC_BUILD.version) || 'dev';
+          return (
+            (window.BHChat && window.BHChat.version) ||
+            (typeof BHC_BUILD !== 'undefined' && BHC_BUILD && BHC_BUILD.version) ||
+            'dev'
+          );
         },
         pendingRestart: function () {
-          return this.plugins.some(function (plugin) {
+          var fromPlugins = this.plugins.some(function (plugin) {
             return plugin.enabled !== plugin.loaded;
           });
+          var fromRuntime = !!(
+            window.BHChat &&
+            typeof window.BHChat.hasPendingRestart === 'function' &&
+            window.BHChat.hasPendingRestart()
+          );
+          return fromRuntime || fromPlugins;
         },
       },
       mounted: function () {
         var self = this;
+        mountedSettingsCount += 1;
         this.refresh();
         this.refreshDevTools();
         this.refreshIndicator();
         this.refreshUpdate();
         if (window.BHChat && window.BHChat.on) {
-          window.BHChat.on('panel-registered', this.refreshPanels);
-          window.BHChat.on('plugin-enabled-changed', this.refreshPlugins);
-          window.BHChat.on('self-update', this.onSelfUpdateResult);
+          this._onPanelRegistered = function () {
+            self.refreshPanels();
+          };
+          this._onPluginEnabledChanged = function () {
+            self.refreshPlugins();
+          };
+          this._onSelfUpdate = function (result) {
+            self.onSelfUpdateResult(result);
+          };
           this._onUpdateProgress = function (progress) {
             self.onSelfUpdateProgress(progress);
           };
-          window.BHChat.on('self-update-progress', this._onUpdateProgress);
           this._onOpenPanel = function (id) {
             self.onOpenPanelEvent(id);
           };
+          window.BHChat.on('panel-registered', this._onPanelRegistered);
+          window.BHChat.on('plugin-enabled-changed', this._onPluginEnabledChanged);
+          window.BHChat.on('self-update', this._onSelfUpdate);
+          window.BHChat.on('self-update-progress', this._onUpdateProgress);
           window.BHChat.on('open-panel', this._onOpenPanel);
         }
         if (pendingPanelId) this.onOpenPanelEvent(pendingPanelId);
@@ -218,12 +258,16 @@
         this.refreshDevTools();
         this.refreshIndicator();
         this.refreshUpdate();
+        if (pendingPanelId) this.onOpenPanelEvent(pendingPanelId);
       },
       beforeDestroy: function () {
+        mountedSettingsCount = Math.max(0, mountedSettingsCount - 1);
         if (window.BHChat && window.BHChat.off) {
-          window.BHChat.off('panel-registered', this.refreshPanels);
-          window.BHChat.off('plugin-enabled-changed', this.refreshPlugins);
-          window.BHChat.off('self-update', this.onSelfUpdateResult);
+          if (this._onPanelRegistered) window.BHChat.off('panel-registered', this._onPanelRegistered);
+          if (this._onPluginEnabledChanged) {
+            window.BHChat.off('plugin-enabled-changed', this._onPluginEnabledChanged);
+          }
+          if (this._onSelfUpdate) window.BHChat.off('self-update', this._onSelfUpdate);
           if (this._onUpdateProgress) window.BHChat.off('self-update-progress', this._onUpdateProgress);
           if (this._onOpenPanel) window.BHChat.off('open-panel', this._onOpenPanel);
         }
@@ -241,7 +285,10 @@
         refreshPanels: function () {
           this.panels =
             (window.BHChat && window.BHChat.listPanels && window.BHChat.listPanels()) || [];
-          if (this.activePanelId && !findPanel(this.panels, this.activePanelId)) {
+          if (pendingPanelId && findPanel(this.panels, pendingPanelId)) {
+            this.activePanelId = pendingPanelId;
+            pendingPanelId = null;
+          } else if (this.activePanelId && !findPanel(this.panels, this.activePanelId)) {
             this.activePanelId = '';
           }
         },
@@ -253,24 +300,36 @@
             return;
           }
           var self = this;
-          Promise.resolve(devtools.isEnabled()).then(function (enabled) {
-            self.devToolsEnabled = !!enabled;
-          });
-          Promise.resolve(devtools.getStatus()).then(function (status) {
-            self.devToolsStatus = status || '';
-          });
+          Promise.resolve(devtools.isEnabled())
+            .then(function (enabled) {
+              self.devToolsEnabled = !!enabled;
+            })
+            .catch(function (err) {
+              self.devToolsStatus = (err && err.message) || '读取 DevTools 状态失败';
+            });
+          Promise.resolve(devtools.getStatus())
+            .then(function (status) {
+              self.devToolsStatus = status || '';
+            })
+            .catch(function (err) {
+              self.devToolsStatus = (err && err.message) || '读取 DevTools 状态失败';
+            });
         },
         onOpenPluginSettings: function (plugin) {
           if (!plugin || !findPanel(this.panels, plugin.id)) return;
           this.activePanelId = plugin.id;
+          pendingPanelId = null;
         },
         onOpenPanelEvent: function (id) {
-          pendingPanelId = id || '';
+          var targetId = id || null;
+          pendingPanelId = null;
           this.refreshPanels();
-          if (pendingPanelId && findPanel(this.panels, pendingPanelId)) {
-            this.activePanelId = pendingPanelId;
+          if (targetId && findPanel(this.panels, targetId)) {
+            this.activePanelId = targetId;
+            pendingPanelId = null;
           } else {
             this.activePanelId = '';
+            pendingPanelId = targetId;
           }
         },
         onReplayOnboard: function () {
@@ -280,13 +339,19 @@
         },
         onBackFromSettings: function () {
           this.activePanelId = '';
+          pendingPanelId = null;
         },
         onTogglePlugin: function (plugin) {
           if (!window.BHChat || !window.BHChat.setPluginEnabled) return;
           var self = this;
-          Promise.resolve(window.BHChat.setPluginEnabled(plugin.id, !plugin.enabled)).then(function () {
-            self.refreshPlugins();
-          });
+          Promise.resolve(window.BHChat.setPluginEnabled(plugin.id, !plugin.enabled))
+            .then(function () {
+              self.refreshPlugins();
+            })
+            .catch(function (err) {
+              self.restartStatus = (err && err.message) || '保存插件开关失败';
+              self.refreshPlugins();
+            });
         },
         onRestart: function () {
           this.restartDialog = true;
@@ -323,11 +388,15 @@
           var api = window.BHChat && window.BHChat.update;
           var self = this;
           if (!api || typeof api.getSettings !== 'function') return;
-          Promise.resolve(api.getSettings()).then(function (settings) {
-            self.updateMode = settings && settings.mode ? settings.mode : 'notify';
-            self.updateChannel =
-              settings && settings.channel === 'release' ? 'release' : 'dev';
-          });
+          Promise.resolve(api.getSettings())
+            .then(function (settings) {
+              self.updateMode = settings && settings.mode ? settings.mode : 'notify';
+              self.updateChannel =
+                settings && settings.channel === 'release' ? 'release' : 'dev';
+            })
+            .catch(function (err) {
+              self.updateStatus = (err && err.message) || '读取更新设置失败';
+            });
           var last = api.lastResult && api.lastResult();
           if (last) this.onSelfUpdateResult(last);
         },
@@ -355,21 +424,33 @@
           var api = window.BHChat && window.BHChat.update;
           if (!api || typeof api.setMode !== 'function') return;
           var self = this;
-          Promise.resolve(api.setMode(mode)).then(function (settings) {
-            self.updateMode = settings && settings.mode ? settings.mode : mode;
-          });
+          Promise.resolve(api.setMode(mode))
+            .then(function (settings) {
+              self.updateMode = settings && settings.mode ? settings.mode : mode;
+            })
+            .catch(function (err) {
+              self.updateStatus = (err && err.message) || '保存检查更新模式失败';
+            });
         },
         onSetUpdateChannel: function (channel) {
           var api = window.BHChat && window.BHChat.update;
           if (!api || typeof api.setChannel !== 'function') return;
           var self = this;
-          Promise.resolve(api.setChannel(channel)).then(function (settings) {
-            self.updateChannel = settings && settings.channel === 'release' ? 'release' : 'dev';
-            self.updateStatus = '正在检查…';
-            return api.check({ manual: true });
-          }).then(function (result) {
-            if (result) self.onSelfUpdateResult(result);
-          });
+          this.updateChecking = true;
+          this.updateStatus = '正在检查…';
+          Promise.resolve(api.setChannel(channel))
+            .then(function (settings) {
+              self.updateChannel = settings && settings.channel === 'release' ? 'release' : 'dev';
+              return api.check({ manual: true });
+            })
+            .then(function (result) {
+              self.updateChecking = false;
+              if (result) self.onSelfUpdateResult(result);
+            })
+            .catch(function (err) {
+              self.updateChecking = false;
+              self.updateStatus = (err && err.message) || '切换更新通道失败';
+            });
         },
         onCheckUpdate: function () {
           var api = window.BHChat && window.BHChat.update;
@@ -408,9 +489,14 @@
           if (!api || typeof api.setVisible !== 'function') return;
           var self = this;
           var next = !this.indicatorVisible;
-          Promise.resolve(api.setVisible(next)).then(function (result) {
-            self.indicatorVisible = result && typeof result.visible === 'boolean' ? result.visible : next;
-          });
+          Promise.resolve(api.setVisible(next))
+            .then(function (result) {
+              self.indicatorVisible =
+                result && typeof result.visible === 'boolean' ? result.visible : next;
+            })
+            .catch(function (err) {
+              self.restartStatus = (err && err.message) || '保存角标设置失败';
+            });
         },
         onToggleDevTools: function () {
           var self = this;
@@ -418,19 +504,27 @@
           if (!devtools) return;
           var next = !this.devToolsEnabled;
           this.devToolsStatus = '正在保存…';
-          Promise.resolve(devtools.setEnabled(next)).then(function (result) {
-            self.devToolsEnabled = !!result.enabled;
-            self.devToolsStatus = result.message || '';
-          });
+          Promise.resolve(devtools.setEnabled(next))
+            .then(function (result) {
+              self.devToolsEnabled = !!(result && result.enabled);
+              self.devToolsStatus = (result && result.message) || '';
+            })
+            .catch(function (err) {
+              self.devToolsStatus = (err && err.message) || '保存 DevTools 设置失败';
+            });
         },
         onOpenDevTools: function () {
           var self = this;
           var devtools = window.BHChat && window.BHChat.devtools;
           if (!devtools) return;
           this.devToolsStatus = '正在尝试打开…';
-          Promise.resolve(devtools.open()).then(function (result) {
-            self.devToolsStatus = result.message || '';
-          });
+          Promise.resolve(devtools.open())
+            .then(function (result) {
+              self.devToolsStatus = (result && result.message) || '';
+            })
+            .catch(function (err) {
+              self.devToolsStatus = (err && err.message) || '打开 DevTools 失败';
+            });
         },
       },
       render: function (h) {
@@ -448,7 +542,12 @@
           ];
           if (this.restartDialog) {
             panelChildren.push(
-              hRestartDialog(h, this.onConfirmRestart, this.onCancelRestart, this.onRestartDialogMaskClick),
+              hRestartDialog(
+                h,
+                this.onConfirmRestart,
+                this.onCancelRestart,
+                this.onRestartDialogMaskClick,
+              ),
             );
           }
           return h('div', { class: 'block betterheyboxchat-setting-block' }, panelChildren);
@@ -467,23 +566,23 @@
             if (plugin.repository) {
               var repoUrl = safeHttpUrl(plugin.repository);
               if (repoUrl) {
-              subChildren.push(
-                h(
-                  'a',
-                  {
-                    class: 'bhchat-link',
-                    attrs: { href: repoUrl, target: '_blank' },
-                    on: {
-                      click: function (e) {
-                        if (e && e.preventDefault) e.preventDefault();
-                        if (e && e.stopPropagation) e.stopPropagation();
-                        window.open(repoUrl, '_blank');
+                subChildren.push(
+                  h(
+                    'a',
+                    {
+                      class: 'bhchat-link',
+                      attrs: { href: repoUrl, target: '_blank' },
+                      on: {
+                        click: function (e) {
+                          if (e && e.preventDefault) e.preventDefault();
+                          if (e && e.stopPropagation) e.stopPropagation();
+                          window.open(repoUrl, '_blank');
+                        },
                       },
                     },
-                  },
-                  '仓库',
-                ),
-              );
+                    '仓库',
+                  ),
+                );
               }
             }
             var rowText = [
@@ -516,23 +615,16 @@
                 ),
               );
             }
-            rowActions.push(hSwitch(h, plugin.enabled));
+            rowActions.push(
+              hSwitch(h, plugin.enabled, function () {
+                self.onTogglePlugin(plugin);
+              }),
+            );
             pluginRows.push(
-              h(
-                'div',
-                {
-                  class: 'row bhchat-row-click',
-                  on: {
-                    click: function () {
-                      self.onTogglePlugin(plugin);
-                    },
-                  },
-                },
-                [
-                  h('div', { class: 'bhchat-row-text' }, rowText),
-                  h('div', { class: 'bhchat-row-actions' }, rowActions),
-                ],
-              ),
+              h('div', { class: 'row' }, [
+                h('div', { class: 'bhchat-row-text' }, rowText),
+                h('div', { class: 'bhchat-row-actions' }, rowActions),
+              ]),
             );
           });
         }
@@ -553,10 +645,14 @@
           );
         }
         pluginChildren.push(
-          h('div', { class: 'bhchat-actions' }, [hBtn(h, '立即重启客户端', 'danger', this.onRestart)]),
+          h('div', { class: 'bhchat-actions' }, [
+            hBtn(h, '立即重启客户端', 'danger', this.onRestart),
+          ]),
         );
         if (this.pendingRestart) {
-          pluginChildren.push(h('p', { class: 'bhchat-hint' }, '插件开关已更改，重启后生效。'));
+          pluginChildren.push(
+            h('p', { class: 'bhchat-hint' }, '插件状态已更改，重启后生效。'),
+          );
         }
         if (this.restartStatus) {
           pluginChildren.push(h('p', { class: 'bhchat-hint' }, this.restartStatus));
@@ -575,6 +671,9 @@
             hBtn(h, '立即打开 DevTools', 'secondary', this.onOpenDevTools),
           ]),
         ];
+        if (this.devToolsStatus) {
+          dtChildren.push(h('p', { class: 'bhchat-hint' }, this.devToolsStatus));
+        }
 
         var mainChildren = [
           h('p', { class: 'title' }, 'BetterHeyboxChat'),
@@ -644,7 +743,13 @@
                 ])
               : null,
             h('div', { class: 'bhchat-actions' }, [
-              hBtn(h, this.updateChecking ? '检查中…' : '立即检查', 'secondary', this.onCheckUpdate, this.updateChecking),
+              hBtn(
+                h,
+                this.updateChecking ? '检查中…' : '立即检查',
+                'secondary',
+                this.onCheckUpdate,
+                this.updateChecking,
+              ),
               this.updateAvailable
                 ? hBtn(h, '下载并安装', 'primary', this.onApplyUpdate, this.updateDownloading)
                 : null,
@@ -656,7 +761,12 @@
         ];
         if (this.restartDialog) {
           mainChildren.push(
-            hRestartDialog(h, this.onConfirmRestart, this.onCancelRestart, this.onRestartDialogMaskClick),
+            hRestartDialog(
+              h,
+              this.onConfirmRestart,
+              this.onCancelRestart,
+              this.onRestartDialogMaskClick,
+            ),
           );
         }
         return h('div', { class: 'block betterheyboxchat-setting-block' }, mainChildren);
@@ -703,7 +813,7 @@
       '.bhchat-btn-danger{background:var(--f-error-fill,#d83c3f);color:#fff}',
       '.bhchat-btn-danger:hover{filter:brightness(1.08)}',
       '.bhchat-btn.is-disabled,.bhchat-btn:disabled{opacity:.4;cursor:not-allowed;filter:none}',
-      '.betterheyboxchat-setting-block .bhchat-switch{width:26px;height:16px;flex-shrink:0;display:inline-block;position:relative}',
+      '.betterheyboxchat-setting-block .bhchat-switch{width:26px;height:16px;flex-shrink:0;display:inline-block;position:relative;cursor:pointer}',
       '.betterheyboxchat-setting-block .bhchat-switch-core{display:block;width:100%;height:100%;border-radius:11px;background:rgba(0,0,0,.28);position:relative;transition:background-color .2s}',
       '.betterheyboxchat-setting-block .bhchat-switch-core:after{content:"";position:absolute;width:12px;height:12px;top:2px;left:2px;border-radius:50%;background:var(--text-3,#8b8e93);transition:left .2s,background-color .2s}',
       '.betterheyboxchat-setting-block .bhchat-switch.on .bhchat-switch-core{background:var(--brand-text,#7dd95e)}',
@@ -769,8 +879,46 @@
     document.head.appendChild(style);
   }
 
+  function isSettingsMenuItem(it) {
+    return !!(
+      it &&
+      typeof it === 'object' &&
+      (it.key === 'about_heychat' ||
+        it.key === 'voice_and_video' ||
+        it.type === 'about_heychat')
+    );
+  }
+
+  function findSettingsMenuArray(exportsObj) {
+    if (!exportsObj || (typeof exportsObj !== 'object' && typeof exportsObj !== 'function')) {
+      return null;
+    }
+    try {
+      if (Array.isArray(exportsObj.Q4)) return exportsObj.Q4;
+    } catch (err) {
+      /* ignore getter error */
+    }
+    if (Array.isArray(exportsObj) && exportsObj.some(isSettingsMenuItem)) {
+      return exportsObj;
+    }
+    var keys = Object.keys(exportsObj);
+    for (var i = 0; i < keys.length; i++) {
+      var val;
+      try {
+        val = exportsObj[keys[i]];
+      } catch (err) {
+        continue;
+      }
+      if (Array.isArray(val) && val.some(isSettingsMenuItem)) {
+        return val;
+      }
+    }
+    return null;
+  }
+
   function patchSettingsBlocks(blocks) {
-    if (!blocks || !Array.isArray(blocks) || blocks[PATCHED_MENU]) return false;
+    if (!blocks || !Array.isArray(blocks)) return false;
+    if (blocks[PATCHED_MENU]) return true;
 
     var item = {
       key: MENU_KEY,
@@ -780,7 +928,7 @@
 
     var audioIdx = -1;
     for (var i = 0; i < blocks.length; i++) {
-      if (blocks[i].key === 'audio') {
+      if (blocks[i] && blocks[i].key === 'audio') {
         audioIdx = i;
         break;
       }
@@ -807,7 +955,11 @@
       var app = document.getElementById && document.getElementById('app');
       var vue = app && app.__vue__;
       var Vue = vue && ((vue.$root && vue.$root.constructor) || vue.constructor);
-      if (Vue && Vue.component && !(Vue.options && Vue.options.components && Vue.options.components[COMPONENT_NAME])) {
+      if (
+        Vue &&
+        Vue.component &&
+        !(Vue.options && Vue.options.components && Vue.options.components[COMPONENT_NAME])
+      ) {
         Vue.component(COMPONENT_NAME, definition);
       }
     } catch (err) {
@@ -816,7 +968,8 @@
   }
 
   function applyUserConfigPatch(comp) {
-    if (!comp || comp[PATCHED_CONFIG]) return false;
+    if (!comp) return false;
+    if (comp[PATCHED_CONFIG]) return true;
 
     var target = comp.options || comp;
     target.components = target.components || {};
@@ -831,7 +984,8 @@
   }
 
   function patchUserConfig(exports) {
-    if (!exports || exports[PATCHED_CONFIG]) return false;
+    if (!exports) return false;
+    if (exports[PATCHED_CONFIG]) return true;
 
     var comp = getVueComponent(exports);
     if (!comp) return false;
@@ -877,26 +1031,64 @@
     return hasAllMarkers(factorySource(factory), VUEX_STORE_MARKERS);
   }
 
+  function isValidEventBusExports(exp) {
+    var bus = exp && (exp.A || exp.default || exp);
+    return !!(
+      bus &&
+      (typeof bus.$dynamic === 'function' ||
+        typeof bus.$jump === 'function' ||
+        typeof bus.$emit === 'function')
+    );
+  }
+
+  function isValidVuexStoreExports(exp) {
+    var st = exp && (exp.A || exp.default || exp);
+    return !!(st && (st.state || st.getters || typeof st.commit === 'function'));
+  }
+
   /**
-   * 按标记扫遍已注册工厂，返回命中的模块 ID 列表；顺便记录进 MODULE_MAP。
-   * 工厂源码里的标记是稳定的，ID 不是，所以这里以源码为准。
+   * 按标记扫遍已注册工厂，返回候选模块 ID 列表。
+   * 注意：不在此处盲目写 MODULE_MAP，必须等实际验证导出结构成功后再记录。
    */
-  function findFactoryIds(requireFn, matcher, mapKey) {
+  function findFactoryIds(requireFn, matcher) {
     var found = [];
     if (!requireFn || !requireFn.m) return found;
     var ids = Object.keys(requireFn.m);
     for (var i = 0; i < ids.length; i++) {
       if (!matcher(requireFn.m[ids[i]])) continue;
       found.push(ids[i]);
-      if (mapKey && !MODULE_MAP[mapKey]) MODULE_MAP[mapKey] = ids[i];
     }
     return found;
+  }
+
+  function probeExportedModuleId(requireFn, matcher, validator, allowRequire) {
+    var ids = findFactoryIds(requireFn, matcher);
+    var cache = (requireFn && requireFn.c) || {};
+    var i, entry;
+    for (i = 0; i < ids.length; i++) {
+      entry = cache[ids[i]];
+      if (entry && entry.exports && validator(entry.exports)) {
+        return String(ids[i]);
+      }
+    }
+    if (!allowRequire) return '';
+    for (i = 0; i < ids.length; i++) {
+      try {
+        var mod = requireFn(ids[i]);
+        if (mod && validator(mod)) {
+          return String(ids[i]);
+        }
+      } catch (err) {
+        continue;
+      }
+    }
+    return '';
   }
 
   function applyKnownPatches(requireFn) {
     if (!requireFn) return;
 
-    var blocksIds = findFactoryIds(requireFn, looksLikeSettingsBlocksFactory, 'SETTINGS_BLOCKS');
+    var blocksIds = findFactoryIds(requireFn, looksLikeSettingsBlocksFactory);
     try {
       for (var i = 0; i < blocksIds.length; i++) {
         var blocksMod = null;
@@ -905,13 +1097,17 @@
         } catch (err) {
           continue;
         }
-        if (blocksMod && Array.isArray(blocksMod.Q4) && patchSettingsBlocks(blocksMod.Q4)) break;
+        var menuArr = findSettingsMenuArray(blocksMod);
+        if (menuArr && patchSettingsBlocks(menuArr)) {
+          MODULE_MAP.SETTINGS_BLOCKS = String(blocksIds[i]);
+          break;
+        }
       }
     } catch (err) {
       console.warn('[BetterHeyboxChat] bootstrap settings menu patch failed:', err);
     }
 
-    var userConfigIds = findFactoryIds(requireFn, looksLikeUserConfigFactory, 'USER_CONFIG');
+    var userConfigIds = findFactoryIds(requireFn, looksLikeUserConfigFactory);
     try {
       for (var j = 0; j < userConfigIds.length; j++) {
         var userMod = null;
@@ -920,7 +1116,10 @@
         } catch (err) {
           continue;
         }
-        if (userMod && patchUserConfig(userMod)) break;
+        if (userMod && patchUserConfig(userMod)) {
+          MODULE_MAP.USER_CONFIG = String(userConfigIds[j]);
+          break;
+        }
       }
     } catch (err) {
       console.warn('[BetterHeyboxChat] bootstrap UserConfig patch failed:', err);
@@ -932,12 +1131,16 @@
       console.warn('[BetterHeyboxChat] bootstrap UpdateDialog patch failed:', err);
     }
 
-    // EventBus / Vuex store：只记录探测到的 ID，不在这里 require。
-    // 它们的调用点（runtime.js / session-restore.js）会自己按 ID 取模块并做 typeof 守卫，
-    // 这样即使探测失败也不会在启动阶段把模块提前执行掉。
+    // EventBus / Vuex store：优先检查已加载缓存，若未加载则安全试探导出结构，只记录真正匹配导出结构的 ID。
     try {
-      findFactoryIds(requireFn, looksLikeEventBusFactory, 'EVENT_BUS');
-      findFactoryIds(requireFn, looksLikeVuexStoreFactory, 'VUEX_STORE');
+      if (!MODULE_MAP.EVENT_BUS) {
+        var busId = probeExportedModuleId(requireFn, looksLikeEventBusFactory, isValidEventBusExports, false);
+        if (busId) MODULE_MAP.EVENT_BUS = busId;
+      }
+      if (!MODULE_MAP.VUEX_STORE) {
+        var storeId = probeExportedModuleId(requireFn, looksLikeVuexStoreFactory, isValidVuexStoreExports, false);
+        if (storeId) MODULE_MAP.VUEX_STORE = storeId;
+      }
     } catch (err) {
       console.warn('[BetterHeyboxChat] bootstrap bus/store probe failed:', err);
     }
@@ -946,14 +1149,19 @@
   /** kind 由 processChunk 在包装时算好，避免每次执行都重新读源码。 */
   function patchLoadedFactory(id, kind, exports) {
     if (kind === 'blocks') {
-      MODULE_MAP.SETTINGS_BLOCKS = String(id);
-      var blocks = exports && exports.Q4;
-      if (Array.isArray(blocks)) return patchSettingsBlocks(blocks);
+      var blocks = findSettingsMenuArray(exports);
+      if (blocks && patchSettingsBlocks(blocks)) {
+        MODULE_MAP.SETTINGS_BLOCKS = String(id);
+        return true;
+      }
       return false;
     }
     if (kind === 'userconfig') {
-      MODULE_MAP.USER_CONFIG = String(id);
-      return patchUserConfig(exports);
+      if (patchUserConfig(exports)) {
+        MODULE_MAP.USER_CONFIG = String(id);
+        return true;
+      }
+      return false;
     }
     return false;
   }
@@ -1037,7 +1245,10 @@
     var methods = target.methods;
     if (!methods || typeof methods.setUpdateConfig !== 'function') return false;
     if (target.name && target.name !== 'UpdateDialog') return false;
-    if (!target.name && Function.prototype.toString.call(methods.setUpdateConfig).indexOf('force_update') === -1) {
+    if (
+      !target.name &&
+      Function.prototype.toString.call(methods.setUpdateConfig).indexOf('force_update') === -1
+    ) {
       return false;
     }
     if (methods.setUpdateConfig.__bhchat_closable) return true;
@@ -1164,13 +1375,24 @@
   var lastResolveProbeAt = 0;
   window.__bhchat_resolve_id__ = function (kind) {
     if (MODULE_MAP[kind]) return MODULE_MAP[kind];
+    var req = window.__bhchat_require__;
     var now = Date.now();
     if (now - lastResolveProbeAt > 1000) {
       lastResolveProbeAt = now;
-      if (window.__bhchat_require__) {
-        applyKnownPatches(window.__bhchat_require__);
+      if (req) {
+        applyKnownPatches(req);
       } else {
         bootstrapPatch();
+        req = window.__bhchat_require__;
+      }
+    }
+    if (!MODULE_MAP[kind] && req) {
+      if (kind === 'EVENT_BUS') {
+        var busId = probeExportedModuleId(req, looksLikeEventBusFactory, isValidEventBusExports, true);
+        if (busId) MODULE_MAP.EVENT_BUS = busId;
+      } else if (kind === 'VUEX_STORE') {
+        var storeId = probeExportedModuleId(req, looksLikeVuexStoreFactory, isValidVuexStoreExports, true);
+        if (storeId) MODULE_MAP.VUEX_STORE = storeId;
       }
     }
     return MODULE_MAP[kind] || '';
@@ -1188,7 +1410,7 @@
   // 3) 主包会覆盖 push — 持续重新 hook（懒加载 chunk 仍需要）
   setInterval(installPushHook, 500);
 
-  // 4) 主包就绪后通过 bootstrap chunk 直接 patch Q4
+  // 4) 主包就绪后通过 bootstrap chunk 直接 patch 设置菜单与组件
   function scheduleBootstrap() {
     bootstrapPatch();
     setTimeout(bootstrapPatch, 100);
@@ -1209,22 +1431,55 @@
     return (vue.$root && vue.$root.constructor) || vue.constructor;
   }
 
+  var fallbackVm = null;
+  var fallbackHost = null;
+
+  function cleanupSettingsFallback() {
+    if (fallbackVm) {
+      try {
+        if (typeof fallbackVm.$destroy === 'function') {
+          fallbackVm.$destroy();
+        }
+      } catch (err) {}
+      try {
+        if (fallbackVm.$el && fallbackVm.$el.parentNode) {
+          fallbackVm.$el.parentNode.removeChild(fallbackVm.$el);
+        }
+      } catch (err) {}
+      fallbackVm = null;
+    }
+    fallbackHost = null;
+  }
+
   function mountSettingsFallback() {
+    if (fallbackVm && (!fallbackHost || !document.body || !document.body.contains(fallbackHost))) {
+      cleanupSettingsFallback();
+    }
     var root = document.querySelector('.cpt-layout-config-content');
     if (!root) return;
     var active = root.querySelector('.left-side .row.active span');
-    if (!active || (active.textContent || '').trim() !== MENU_LABEL) return;
-    var host = root.querySelector('.config-content-wrapper') || root.querySelector('.right-side .scroll-wrapper');
+    if (!active || (active.textContent || '').trim() !== MENU_LABEL) {
+      if (fallbackVm) cleanupSettingsFallback();
+      return;
+    }
+    var host =
+      root.querySelector('.config-content-wrapper') ||
+      root.querySelector('.right-side .scroll-wrapper');
     if (!host || host.querySelector('.betterheyboxchat-setting-block')) return;
+    cleanupSettingsFallback();
     var Vue = getVueCtor();
     if (!Vue) return;
     var mountPoint = document.createElement('div');
     host.appendChild(mountPoint);
     try {
-      new Vue(buildSettingsComponent()).$mount(mountPoint);
+      fallbackVm = new Vue(buildSettingsComponent()).$mount(mountPoint);
+      fallbackHost = host;
       injectNativeStyles();
       console.log('[BetterHeyboxChat] settings panel mounted via fallback');
     } catch (err) {
+      if (mountPoint.parentNode) mountPoint.parentNode.removeChild(mountPoint);
+      fallbackVm = null;
+      fallbackHost = null;
       console.warn('[BetterHeyboxChat] settings fallback mount failed:', err);
     }
   }
@@ -1333,7 +1588,7 @@
         makeBtn('忽略此版本', 'secondary', function () {
           if (state.applying) return;
           if (window.BHChat.update && window.BHChat.update.ignore) {
-            window.BHChat.update.ignore(remote);
+            Promise.resolve(window.BHChat.update.ignore(remote)).catch(function () {});
           }
           closeDialog();
         }),
@@ -1409,7 +1664,9 @@
     if (window.BHChat && window.BHChat.on && !window.__bhchat_open_panel_hook__) {
       window.__bhchat_open_panel_hook__ = true;
       window.BHChat.on('open-panel', function (id) {
-        pendingPanelId = id || '';
+        if (!mountedSettingsCount) {
+          pendingPanelId = id || null;
+        }
       });
     }
     if (!window.__bhchat_update_ui__) setTimeout(waitSelfUpdateUi, 400);

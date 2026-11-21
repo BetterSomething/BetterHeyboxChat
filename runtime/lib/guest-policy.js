@@ -129,7 +129,8 @@ function summarizeEmbedResult(result) {
 
 function buildInjectScript(watch) {
   watch = watch || {};
-  var styleId = 'bhchat-guest-style-' + String(watch.id || '');
+  var watchId = String(watch.id || '');
+  var styleId = 'bhchat-guest-style-' + watchId;
   var parts = [];
   if (watch.css) {
     parts.push(
@@ -137,14 +138,24 @@ function buildInjectScript(watch) {
         JSON.stringify(styleId) +
         ');if(!__s){__s=document.createElement("style");__s.id=' +
         JSON.stringify(styleId) +
-        ';document.documentElement.appendChild(__s);}' +
+        ';(document.head||document.documentElement).appendChild(__s);}' +
         '__s.textContent=' +
         JSON.stringify(watch.css) +
         ';',
     );
   }
   if (watch.js) {
-    parts.push(watch.js);
+    parts.push(
+      'var __g=window.__bhchat_guest_injected__;' +
+        'if(!__g){__g=Object.create(null);try{Object.defineProperty(window,"__bhchat_guest_injected__",{value:__g,configurable:true});}catch(e){window.__bhchat_guest_injected__=__g;}}' +
+        'if(!__g[' +
+        JSON.stringify(watchId) +
+        ']){__g[' +
+        JSON.stringify(watchId) +
+        ']=true;(function(){' +
+        watch.js +
+        '\n})();}',
+    );
   }
   return '(function(){' + parts.join('') + '})();';
 }

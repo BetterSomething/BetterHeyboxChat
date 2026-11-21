@@ -39,6 +39,31 @@ function isAllowedCookieUrl(url) {
   return guestPolicy.isAllowedCookieUrl(url);
 }
 
+function isTrustedMainFrame(event) {
+  try {
+    if (!event || !event.sender || event.sender.isDestroyed()) return false;
+    const sender = event.sender;
+    if (event.senderFrame && sender.mainFrame && event.senderFrame !== sender.mainFrame) {
+      return false;
+    }
+    let mainUrl = '';
+    if (sender.mainFrame && typeof sender.mainFrame.url === 'string') {
+      mainUrl = sender.mainFrame.url;
+    } else if (typeof sender.getURL === 'function') {
+      mainUrl = sender.getURL();
+    }
+    mainUrl = String(mainUrl || '').trim();
+    if (!mainUrl) return true;
+    const lower = mainUrl.toLowerCase();
+    if (lower.startsWith('http:') || lower.startsWith('https:')) {
+      return false;
+    }
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
 function resolveFrame(mod, processId, routingId) {
   try {
     if (!mod.webFrameMain || typeof mod.webFrameMain.fromId !== 'function') return null;
@@ -86,10 +111,14 @@ function attachShortcuts(win) {
   win.webContents.on('before-input-event', (event, input) => {
     if (!isDevToolsEnabled()) return;
     if (input.type !== 'keyDown') return;
+    if (input.isAutoRepeat) return;
     const key = String(input.key || '');
     const open =
       key === 'F12' || ((input.control || input.meta) && input.shift && key.toLowerCase() === 'i');
     if (!open) return;
+    if (event && typeof event.preventDefault === 'function') {
+      event.preventDefault();
+    }
     try {
       if (win.webContents.isDevToolsOpened()) {
         win.webContents.closeDevTools();
@@ -112,6 +141,18 @@ function attachExisting(mod) {
   } catch (err) {
     console.warn('[BetterHeyboxChat] attach existing windows failed:', err);
   }
+}
+
+function cookieRemovalUrl(cookie, fallbackUrl) {
+  try {
+    const rawDomain = String((cookie && cookie.domain) || '').replace(/^\.+/, '');
+    if (rawDomain) {
+      const proto = cookie && cookie.secure ? 'https://' : 'http://';
+      const cookiePath = String((cookie && cookie.path) || '/');
+      return proto + rawDomain + (cookiePath.startsWith('/') ? cookiePath : '/' + cookiePath);
+    }
+  } catch (err) {}
+  return String(fallbackUrl || '');
 }
 
 function patchElectron(mod) {
@@ -168,6 +209,7 @@ function patchElectron(mod) {
   if (mod.ipcMain && !mod.ipcMain.__bhchat_dt_ipc) {
     mod.ipcMain.__bhchat_dt_ipc = true;
     mod.ipcMain.on('bhchat:open-devtools', (event) => {
+      if (!isTrustedMainFrame(event)) return;
       if (!isDevToolsEnabled()) return;
       try {
         const wc = event.sender;
@@ -179,6 +221,7 @@ function patchElectron(mod) {
       }
     });
     mod.ipcMain.handle('bhchat:get-session-cookies', async (event, filter) => {
+      if (!isTrustedMainFrame(event)) return [];
       const url = (filter && filter.url) || 'https://api.xiaoheihe.cn';
       if (!isAllowedCookieUrl(url)) return [];
       try {
@@ -201,6 +244,7 @@ function patchElectron(mod) {
       }
     });
     mod.ipcMain.handle('bhchat:guest-watch', async (event, spec) => {
+      if (!isTrustedMainFrame(event)) return { ok: false, error: 'untrusted sender' };
       const sanitized = guestPolicy.sanitizeWatch(spec);
       if (!sanitized.ok) return sanitized;
       guestWatches.set(sanitized.watch.id, sanitized.watch);
@@ -214,16 +258,19 @@ function patchElectron(mod) {
       attachExisting(mod);
       return { ok: true, id: sanitized.watch.id };
     });
-    mod.ipcMain.handle('bhchat:guest-unwatch', async (_event, id) => {
+    mod.ipcMain.handle('bhchat:guest-unwatch', async (event, id) => {
+      if (!isTrustedMainFrame(event)) return { ok: false, removed: false };
       const removed = guestWatches.delete(String(id || ''));
       return { ok: true, removed: removed };
     });
     mod.ipcMain.handle('bhchat:guest-list', async (event) => {
+      if (!isTrustedMainFrame(event)) return [];
       const sender = event && event.sender;
       if (!sender || sender.isDestroyed()) return [];
       return guestPolicy.listGuestFrameInfo(sender.mainFrame);
     });
     mod.ipcMain.handle('bhchat:guest-run', async (event, opts) => {
+      if (!isTrustedMainFrame(event)) return { ok: false, error: 'untrusted sender' };
       const code = opts && opts.code != null ? String(opts.code) : '';
       if (code.length > guestPolicy.SCRIPT_LIMIT) return { ok: false, error: 'js too long' };
       const sender = event && event.sender;
@@ -243,6 +290,9 @@ function patchElectron(mod) {
       return { ok: true, ran: results.length, results: results };
     });
     mod.ipcMain.handle('bhchat:cookies-make-embeddable', async (event, filter) => {
+      if (!isTrustedMainFrame(event)) {
+        return guestPolicy.summarizeEmbedResult({ ok: false, changed: 0 });
+      }
       const url = (filter && filter.url) || '';
       if (!guestPolicy.isAllowedCookieUrl(url)) {
         return guestPolicy.summarizeEmbedResult({ ok: false, changed: 0 });
@@ -257,6 +307,11 @@ function patchElectron(mod) {
         for (let i = 0; i < (list || []).length; i++) {
           const item = list[i];
           if (guestPolicy.isAlreadyEmbeddable(item)) continue;
+          const targetUrl = cookieRemovalUrl(item, url);
+          await sender.session.cookies.remove(url, item.name).catch(() => {});
+          if (targetUrl && targetUrl !== url) {
+            await sender.session.cookies.remove(targetUrl, item.name).catch(() => {});
+          }
           await sender.session.cookies.set(guestPolicy.toEmbeddableCookieDetails(item, url));
           changed += 1;
         }
@@ -267,13 +322,15 @@ function patchElectron(mod) {
       }
     });
     mod.ipcMain.handle('bhchat:perf-get-status', async (event) => {
+      if (!isTrustedMainFrame(event)) return null;
       const config = perfPolicy.effectiveConfig();
       const win = senderWindow(mod, event);
       return Object.assign(perfPolicy.getRuntimeStatus(config), {
         window: perfPolicy.windowStateFrom(win),
       });
     });
-    mod.ipcMain.handle('bhchat:perf-set-config', async (_event, partial) => {
+    mod.ipcMain.handle('bhchat:perf-set-config', async (event, partial) => {
+      if (!isTrustedMainFrame(event)) return { ok: false, error: 'untrusted sender' };
       const config = perfPolicy.writeConfig(partial || {});
       return {
         config: config,
@@ -281,9 +338,11 @@ function patchElectron(mod) {
       };
     });
     mod.ipcMain.handle('bhchat:perf-window-state', async (event) => {
+      if (!isTrustedMainFrame(event)) return { visible: true, minimized: false, focused: true, ok: false };
       return perfPolicy.windowStateFrom(senderWindow(mod, event));
     });
     mod.ipcMain.handle('bhchat:perf-clear-http-cache', async (event) => {
+      if (!isTrustedMainFrame(event)) return { ok: false };
       try {
         const sender = event && event.sender;
         if (!sender || sender.isDestroyed() || !sender.session || typeof sender.session.clearCache !== 'function') {
@@ -296,10 +355,12 @@ function patchElectron(mod) {
         return { ok: false };
       }
     });
-    mod.ipcMain.handle('bhchat:perf-memory', async () => {
+    mod.ipcMain.handle('bhchat:perf-memory', async (event) => {
+      if (!isTrustedMainFrame(event)) return { ok: false, workingSetKb: 0, processes: 0 };
       return perfPolicy.collectAppMemory(mod);
     });
     mod.ipcMain.handle('bhchat:perf-trim', async (event) => {
+      if (!isTrustedMainFrame(event)) return { ok: false, error: 'untrusted sender', trimmed: 0 };
       const config = perfPolicy.effectiveConfig();
       if (!config.enabled) return { ok: false, error: 'disabled', trimmed: 0 };
       const pids = perfPolicy.collectAppPids(mod, event && event.sender);

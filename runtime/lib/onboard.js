@@ -15,7 +15,7 @@
     var out = new Array(list.length);
     var cursor = 0;
     var active = 0;
-    return new Promise(function (resolve, reject) {
+    return new Promise(function (resolve) {
       function next() {
         if (cursor >= list.length && active === 0) {
           resolve(out);
@@ -24,13 +24,26 @@
         while (active < cap && cursor < list.length) {
           (function (index) {
             active += 1;
-            Promise.resolve(worker(list[index], index)).then(
+            var task;
+            try {
+              task = Promise.resolve(worker(list[index], index));
+            } catch (syncErr) {
+              task = Promise.reject(syncErr);
+            }
+            task.then(
               function (value) {
                 out[index] = value;
                 active -= 1;
                 next();
               },
-              reject,
+              function (err) {
+                out[index] = {
+                  ok: false,
+                  error: (err && err.message) || String(err || '任务失败'),
+                };
+                active -= 1;
+                next();
+              },
             );
           })(cursor++);
         }
@@ -88,6 +101,7 @@
   var state = {
     active: false,
     replay: false,
+    aborted: false,
     step: 'welcome',
     installing: false,
     installError: '',
@@ -97,6 +111,9 @@
   };
 
   var bootStarted = false;
+  var autoStartChecking = false;
+  var hasStartedOnce = false;
+  var installSeq = 0;
 
   function storage() {
     return window.BHChat && window.BHChat.storage;
@@ -105,15 +122,20 @@
   function loadRecord() {
     var api = storage();
     if (!api) return Promise.resolve(null);
-    return Promise.resolve(api.get(STORAGE_KEY)).then(function (saved) {
-      return saved && typeof saved === 'object' ? saved : null;
-    });
+    return Promise.resolve(api.get(STORAGE_KEY)).then(
+      function (saved) {
+        return saved && typeof saved === 'object' ? saved : null;
+      },
+      function () {
+        return null;
+      },
+    );
   }
 
   function saveRecord(status) {
     var api = storage();
     if (!api) return Promise.resolve();
-    return Promise.resolve(api.set(STORAGE_KEY, { version: 1, status: status }));
+    return Promise.resolve(api.set(STORAGE_KEY, { version: 1, status: status })).catch(function () {});
   }
 
   function userPlugins() {
@@ -130,9 +152,11 @@
     });
     var preload = window.bhchatPreload && window.bhchatPreload.plugins;
     if (preload && typeof preload.listUserPlugins === 'function') {
-      (preload.listUserPlugins() || []).forEach(function (item) {
-        if (item && item.id) map[item.id] = true;
-      });
+      try {
+        (preload.listUserPlugins() || []).forEach(function (item) {
+          if (item && item.id) map[item.id] = true;
+        });
+      } catch (err) {}
     }
     return map;
   }
@@ -179,21 +203,38 @@
     });
   }
 
+  function stripLeadingV(ver) {
+    return String(ver == null ? '' : ver).trim().replace(/^[vV]/, '');
+  }
+
   function clientVersion() {
-    return (window.asar_version || (window.BHChat && window.BHChat.clientVersion) || '1.56.0') + '';
+    var fromBhc = window.BHChat && window.BHChat.clientVersion;
+    var raw = (fromBhc && fromBhc !== 'unknown' ? fromBhc : window.asar_version) || '1.56.0';
+    var clean = stripLeadingV(raw);
+    return /^\d+(?:\.\d+)+/.test(clean) ? clean : '1.56.0';
   }
 
   function loadMarketSettings() {
     var ns = window.BHChat && window.BHChat.storage && window.BHChat.storage.ns('marketplace');
-    if (!ns) return Promise.resolve({ mirror: 'https://gh.qmqaq.top/', localDebug: false, localRoot: '' });
-    return Promise.resolve(ns.get('settings')).then(function (saved) {
-      saved = saved && typeof saved === 'object' ? saved : {};
-      return {
-        mirror: typeof saved.mirror === 'string' && saved.mirror.trim() ? saved.mirror.trim() : 'https://gh.qmqaq.top/',
-        localDebug: !!saved.localDebug,
-        localRoot: typeof saved.localRoot === 'string' ? saved.localRoot.trim() : '',
-      };
-    });
+    if (!ns) {
+      return Promise.resolve({ mirror: 'https://gh.qmqaq.top/', localDebug: false, localRoot: '' });
+    }
+    return Promise.resolve(ns.get('settings')).then(
+      function (saved) {
+        saved = saved && typeof saved === 'object' ? saved : {};
+        return {
+          mirror:
+            typeof saved.mirror === 'string' && saved.mirror.trim()
+              ? saved.mirror.trim()
+              : 'https://gh.qmqaq.top/',
+          localDebug: !!saved.localDebug,
+          localRoot: typeof saved.localRoot === 'string' ? saved.localRoot.trim() : '',
+        };
+      },
+      function () {
+        return { mirror: 'https://gh.qmqaq.top/', localDebug: false, localRoot: '' };
+      },
+    );
   }
 
   function recommendIds() {
@@ -221,6 +262,7 @@
 
   function openMarket() {
     return openSettingsHome().then(function (ok) {
+      if (state.aborted || !state.active) return false;
       if (window.BHChat.emit) window.BHChat.emit('open-panel', 'marketplace');
       if (typeof window.BHChat.openPanel === 'function') {
         window.BHChat.openPanel('marketplace');
@@ -245,18 +287,26 @@
   }
 
   function skip() {
+    hasStartedOnce = true;
+    state.aborted = true;
+    installSeq += 1;
     if (!state.replay) saveRecord('skipped');
     setInactive('');
   }
 
   function finish(status) {
+    hasStartedOnce = true;
+    state.aborted = true;
+    installSeq += 1;
     setInactive(state.replay ? '' : status || 'done');
-    if (!state.replay) saveRecord(status || 'done');
   }
 
   function start(opts) {
     opts = opts || {};
+    hasStartedOnce = true;
+    installSeq += 1;
     state.active = true;
+    state.aborted = false;
     state.replay = !!opts.replay;
     state.step = 'welcome';
     state.installing = false;
@@ -305,6 +355,8 @@
       render();
       return;
     }
+    var currentSeq = ++installSeq;
+    state.aborted = false;
     state.installing = true;
     state.installError = '';
     state.installStatus = '正在准备…';
@@ -312,6 +364,7 @@
     render();
     loadMarketSettings()
       .then(function (settings) {
+        if (state.aborted || currentSeq !== installSeq || !state.active) return null;
         var installed = installedIdMap();
         var ids = recommendIds().filter(function (id) {
           return !installed[id];
@@ -327,6 +380,9 @@
         var errors = [];
         var done = 0;
         return runPool(ids, PLUGIN_CONCURRENCY, function (id) {
+          if (state.aborted || currentSeq !== installSeq) {
+            return Promise.resolve({ ok: false, aborted: true });
+          }
           return Promise.resolve(
             api.installRemote({
               id: id,
@@ -335,17 +391,30 @@
               localDebug: !!settings.localDebug,
               localRoot: settings.localDebug ? settings.localRoot : '',
             }),
-          ).then(function (result) {
-            done += 1;
-            state.installStatus = '正在并发安装 ' + done + '/' + ids.length + '：' + id;
-            state.percent = Math.round((done / ids.length) * 100);
-            render();
-            if (result && result.ok) okIds.push(result.id || id);
-            else errors.push(id);
-          });
+          )
+            .catch(function (err) {
+              return { ok: false, error: (err && err.message) || String(err || '安装失败') };
+            })
+            .then(function (result) {
+              done += 1;
+              if (result && result.ok) okIds.push(result.id || id);
+              else if (!result || !result.aborted) errors.push(id);
+              if (!state.aborted && currentSeq === installSeq && state.active) {
+                state.installStatus = '正在并发安装 ' + done + '/' + ids.length + '：' + id;
+                state.percent = Math.round((done / ids.length) * 100);
+                render();
+              }
+              return result;
+            });
         }).then(function () {
+          if (okIds.length && window.BHChat && typeof window.BHChat.refreshUserPlugins === 'function') {
+            window.BHChat.refreshUserPlugins();
+          }
+          if (state.aborted || currentSeq !== installSeq || !state.active) {
+            state.installing = false;
+            return;
+          }
           state.installing = false;
-          if (!state.active) return;
           state.installedIds = okIds;
           state.percent = 100;
           if (!okIds.length) {
@@ -360,6 +429,10 @@
         });
       })
       .catch(function (err) {
+        if (state.aborted || currentSeq !== installSeq || !state.active) {
+          state.installing = false;
+          return;
+        }
         state.installing = false;
         state.installError = (err && err.message) || '安装失败';
         render();
@@ -621,33 +694,48 @@
         return;
       }
       var done = false;
-      function finish() {
+      function finishWait() {
         if (done) return;
         done = true;
         resolve();
       }
-      window.BHChat.on('session-ready', finish);
-      setTimeout(finish, 8000);
+      window.BHChat.on('session-ready', finishWait);
+      setTimeout(finishWait, 8000);
     });
   }
 
   function maybeAutoStart() {
-    if (state.active) return;
-    return loadRecord().then(function (record) {
-      if (!shouldAutoStart(record, userPlugins().length)) return;
-      return waitFor(isLoggedIn, 30000).then(function (loggedIn) {
-        if (!loggedIn) return;
-        return waitFor(function () {
-          return !isScreenSharing();
-        }, 120000).then(function (idle) {
-          if (!idle || state.active) return;
-          return loadRecord().then(function (again) {
-            if (!shouldAutoStart(again, userPlugins().length)) return;
-            start({ replay: false });
+    if (state.active || hasStartedOnce || autoStartChecking) {
+      return Promise.resolve();
+    }
+    autoStartChecking = true;
+    return loadRecord()
+      .then(function (record) {
+        if (state.active || hasStartedOnce) return;
+        if (!shouldAutoStart(record, Object.keys(installedIdMap()).length)) return;
+        return waitFor(isLoggedIn, 30000).then(function (loggedIn) {
+          if (!loggedIn || state.active || hasStartedOnce) return;
+          return waitFor(function () {
+            return !isScreenSharing();
+          }, 120000).then(function (idle) {
+            if (!idle || state.active || hasStartedOnce) return;
+            return loadRecord().then(function (again) {
+              if (state.active || hasStartedOnce) return;
+              if (!shouldAutoStart(again, Object.keys(installedIdMap()).length)) return;
+              start({ replay: false });
+            });
           });
         });
-      });
-    });
+      })
+      .then(
+        function () {
+          autoStartChecking = false;
+        },
+        function (err) {
+          autoStartChecking = false;
+          console.warn('[BetterHeyboxChat] onboard autoStart failed:', err);
+        },
+      );
   }
 
   function boot() {
@@ -675,6 +763,9 @@
       finish: finish,
     };
     window.BHChat.on('ready', boot);
+    if (typeof window.BHChat.onReady === 'function') {
+      window.BHChat.onReady(boot);
+    }
     window.BHChat.on('session-ready', function () {
       if (bootStarted) maybeAutoStart();
       else boot();
