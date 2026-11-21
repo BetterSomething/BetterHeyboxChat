@@ -7,6 +7,7 @@ pub struct ClientInstall {
     pub version: String,
     pub version_dir: PathBuf,
     pub app_dir: PathBuf,
+    #[allow(dead_code)]
     pub package_name: String,
     pub electron_version: Option<String>,
 }
@@ -16,10 +17,21 @@ pub struct PatchState {
     pub installed: bool,
     pub preload_patched: bool,
     pub html_patched: bool,
+    pub index_patched: bool,
     pub runtime_present: bool,
     pub loader_version: Option<String>,
     pub installed_at: Option<String>,
     pub client_version: Option<String>,
+}
+
+impl PatchState {
+    pub fn any_present(&self) -> bool {
+        self.installed
+            || self.preload_patched
+            || self.html_patched
+            || self.index_patched
+            || self.runtime_present
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -48,7 +60,37 @@ pub struct PackageJson {
 
 #[cfg(test)]
 mod tests {
-    use super::{InstallManifest, PackageJson};
+    use super::{InstallManifest, PackageJson, PatchState};
+
+    #[test]
+    fn patch_state_any_present_covers_all_partial_flags() {
+        assert!(!PatchState::default().any_present());
+        assert!(PatchState {
+            installed: true,
+            ..Default::default()
+        }
+        .any_present());
+        assert!(PatchState {
+            preload_patched: true,
+            ..Default::default()
+        }
+        .any_present());
+        assert!(PatchState {
+            html_patched: true,
+            ..Default::default()
+        }
+        .any_present());
+        assert!(PatchState {
+            index_patched: true,
+            ..Default::default()
+        }
+        .any_present());
+        assert!(PatchState {
+            runtime_present: true,
+            ..Default::default()
+        }
+        .any_present());
+    }
 
     #[test]
     fn install_manifest_reads_camel_and_snake() {

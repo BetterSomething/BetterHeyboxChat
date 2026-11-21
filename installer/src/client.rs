@@ -8,12 +8,16 @@ const PROCESS_NAME: &str = "HeyboxChat.exe";
 const EXIT_TIMEOUT: Duration = Duration::from_secs(15);
 const EXIT_POLL: Duration = Duration::from_millis(200);
 
+pub fn check_heybox_running() -> Result<bool, String> {
+    platform::check_process_running(PROCESS_NAME)
+}
+
 pub fn is_heybox_running() -> bool {
-    platform::is_process_running(PROCESS_NAME)
+    check_heybox_running().unwrap_or(false)
 }
 
 pub fn stop_heybox() -> Result<(), String> {
-    if !is_heybox_running() {
+    if !check_heybox_running()? {
         return Ok(());
     }
     platform::kill_process(PROCESS_NAME)
@@ -21,7 +25,7 @@ pub fn stop_heybox() -> Result<(), String> {
 
 pub fn wait_for_exit(timeout: Duration) -> Result<(), String> {
     let start = Instant::now();
-    while is_heybox_running() {
+    while check_heybox_running()? {
         if start.elapsed() >= timeout {
             return Err("等待黑盒语音退出超时，请手动关闭后重试。".into());
         }
@@ -66,7 +70,7 @@ pub fn restart_heybox_if_was_running(
 }
 
 pub fn stop_if_running() -> Result<bool, String> {
-    let was_running = is_heybox_running();
+    let was_running = check_heybox_running()?;
     if was_running {
         stop_heybox()?;
         wait_for_exit(EXIT_TIMEOUT)?;
@@ -83,20 +87,28 @@ mod platform {
     // 安装器是 GUI 进程时，tasklist / taskkill 这类控制台程序会各弹一个窗口。
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    pub fn is_process_running(image_name: &str) -> bool {
+    pub fn check_process_running(image_name: &str) -> Result<bool, String> {
         let output = Command::new("tasklist")
             .args(["/FI", &format!("IMAGENAME eq {image_name}"), "/NH"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output()
+            .map_err(|e| format!("无法执行 tasklist 检测黑盒语音进程状态: {e}"))?;
 
-        match output {
-            Ok(output) if output.status.success() => {
-                String::from_utf8_lossy(&output.stdout)
-                    .to_ascii_lowercase()
-                    .contains(&image_name.to_ascii_lowercase())
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                return Err(format!(
+                    "执行 tasklist 检测进程状态失败（退出码 {:?}）。",
+                    output.status.code()
+                ));
             }
-            _ => false,
+            return Err(format!("执行 tasklist 检测进程状态失败: {detail}"));
         }
+
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .to_ascii_lowercase()
+            .contains(&image_name.to_ascii_lowercase()))
     }
 
     pub fn kill_process(image_name: &str) -> Result<(), String> {
@@ -109,7 +121,7 @@ mod platform {
             .status()
             .map_err(|e| format!("关闭黑盒语音失败: {e}"))?;
 
-        if status.success() || !is_process_running(image_name) {
+        if status.success() || !check_process_running(image_name)? {
             Ok(())
         } else {
             Err("无法关闭黑盒语音，请手动退出后重试。".into())
@@ -136,8 +148,8 @@ mod platform {
 mod platform {
     use std::path::Path;
 
-    pub fn is_process_running(_image_name: &str) -> bool {
-        false
+    pub fn check_process_running(_image_name: &str) -> Result<bool, String> {
+        Ok(false)
     }
 
     pub fn kill_process(_image_name: &str) -> Result<(), String> {

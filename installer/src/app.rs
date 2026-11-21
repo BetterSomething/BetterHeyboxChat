@@ -86,6 +86,8 @@ impl InstallerApp {
                 "已安装 BetterHeyboxChat v{}",
                 self.patch_state.loader_version.as_deref().unwrap_or("?")
             );
+        } else if self.patch_state.any_present() {
+            self.status_text = "检测到不完整的安装残留，可点击重装或卸载修复。".into();
         } else {
             self.status_text = "就绪，可以安装。".into();
         }
@@ -100,7 +102,7 @@ impl InstallerApp {
     }
 
     pub(crate) fn can_uninstall(&self) -> bool {
-        self.patch_state.installed && !self.busy
+        self.patch_state.any_present() && !self.busy
     }
 
     fn ensure_admin(&mut self) -> bool {
@@ -233,12 +235,16 @@ impl InstallerApp {
             .pick_folder()
         {
             match userdata::set_data_root(&path) {
-                Ok(root) => {
-                    self.data_root_text = root.display().to_string();
-                    self.status_text = format!(
-                        "数据目录已改为 {}。请重启黑盒语音使插件目录生效。",
-                        self.data_root_text
-                    );
+                Ok(outcome) => {
+                    self.data_root_text = outcome.root.display().to_string();
+                    if outcome.skipped_nonempty_target {
+                        self.status_text = "数据目录已切换（目标 plugins 非空，未覆盖已有插件）".into();
+                    } else {
+                        self.status_text = format!(
+                            "数据目录已改为 {}。请重启黑盒语音使插件目录生效。",
+                            self.data_root_text
+                        );
+                    }
                 }
                 Err(err) => {
                     self.status_text = err;

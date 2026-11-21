@@ -67,6 +67,10 @@ fn main() -> eframe::Result<()> {
         if elevate::request_admin_relaunch() {
             return Ok(());
         }
+        if cli::wants_silent_reinstall(&args) {
+            eprintln!("未获得管理员权限，已取消静默更新。");
+            std::process::exit(1);
+        }
     }
 
     if cli::wants_silent_reinstall(&args) {

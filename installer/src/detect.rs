@@ -382,6 +382,14 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn test_tmp_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../.tmp-rust-test-detect-{name}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     fn write_client(install_root: &Path, outer: &str, inner: &str, pkg_version: &str) {
         let app = install_root
             .join(outer)
@@ -401,19 +409,23 @@ mod tests {
 
     #[test]
     fn hot_update_layout_inner_dir_differs_from_outer() {
-        let tmp = std::env::temp_dir().join("bhchat-detect-test-hotupdate");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
+        let tmp = test_tmp_dir("hotupdate");
 
         // 官方热更新布局：外层加载器目录 1.60.0 不动，内层整包换成 1.61.0
         write_client(&tmp, "1.60.0", "1.61.0", "1.61.0");
 
         let install = resolve_install_from_root(&tmp).expect("应能识别热更新布局");
         assert_eq!(install.version, "1.61.0");
-        assert!(install
-            .app_dir
-            .to_string_lossy()
-            .ends_with(r"1.60.0\resources\versions\1.61.0\app"));
+        let expected_suffix = Path::new("1.60.0")
+            .join("resources")
+            .join("versions")
+            .join("1.61.0")
+            .join("app");
+        assert!(
+            install.app_dir.ends_with(&expected_suffix),
+            "unexpected app_dir: {}",
+            install.app_dir.display()
+        );
         assert_eq!(install.electron_version.as_deref(), Some("43.4.1"));
 
         fs::remove_dir_all(&tmp).unwrap();
@@ -421,9 +433,7 @@ mod tests {
 
     #[test]
     fn classic_layout_still_works() {
-        let tmp = std::env::temp_dir().join("bhchat-detect-test-classic");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
+        let tmp = test_tmp_dir("classic");
 
         // 旧布局：内外同名
         write_client(&tmp, "1.60.0", "1.60.0", "1.60.0");
@@ -436,9 +446,7 @@ mod tests {
 
     #[test]
     fn picks_highest_inner_version_when_multiple() {
-        let tmp = std::env::temp_dir().join("bhchat-detect-test-multi");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
+        let tmp = test_tmp_dir("multi");
 
         write_client(&tmp, "1.60.0", "1.59.0", "1.59.0");
         write_client(&tmp, "1.60.0", "1.61.0", "1.61.0");
@@ -448,10 +456,16 @@ mod tests {
 
         let install = resolve_install_from_root(&tmp).expect("应取内层最高版本");
         assert_eq!(install.version, "2.3.4");
-        assert!(install
-            .app_dir
-            .to_string_lossy()
-            .ends_with(r"1.60.0\resources\versions\2.3.4\app"));
+        let expected_suffix = Path::new("1.60.0")
+            .join("resources")
+            .join("versions")
+            .join("2.3.4")
+            .join("app");
+        assert!(
+            install.app_dir.ends_with(&expected_suffix),
+            "unexpected app_dir: {}",
+            install.app_dir.display()
+        );
 
         fs::remove_dir_all(&tmp).unwrap();
     }
