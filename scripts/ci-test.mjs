@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -11,6 +10,7 @@ import {
   installerArtifactName,
   isSemver,
   pickReleaseTag,
+  previousReleaseTag,
   renderUpdateJson,
   resolveBuild,
   stripV,
@@ -19,6 +19,9 @@ import {
 const require = createRequire(import.meta.url);
 const selfUpdate = require('../runtime/lib/self-update.js');
 const pluginRegistry = require('../runtime/lib/plugin-registry.js');
+const pluginStore = require('../runtime/lib/plugin-store.js');
+const pluginPackage = require('../runtime/lib/plugin-package.js');
+const patchGuard = require('../runtime/lib/patch-guard.js');
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const patchJs = path.join(root, 'packages/loader/dist/patch.js');
@@ -44,6 +47,14 @@ function testVersioning() {
   assert(dev.version === 'c73b142' && dev.channel === 'dev', '短 SHA 应走开发版');
 
   assert(pickReleaseTag(['v0.1.0', 'v0.2.0', 'dev']) === 'v0.2.0', '应取最大 semver tag');
+  assert(
+    previousReleaseTag(['v0.1.0', 'v0.2.0', 'v0.3.0', 'dev'], 'v0.2.0') === 'v0.1.0',
+    'previousReleaseTag 应取严格小于当前版本的最大 tag',
+  );
+  assert(
+    previousReleaseTag(['v0.1.0', 'v0.2.0', 'dev'], 'dev') === 'v0.2.0',
+    'dev 通道应取最大正式版 tag',
+  );
 
   const notes = formatUpdateNotes([
     'docs: skip',
@@ -172,15 +183,17 @@ async function testReinstall() {
     pathToFileURL(patchJs).href
   );
 
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bhchat-ci-'));
+  const tmp = path.join(root, '.tmp-ci-reinstall');
+  fs.rmSync(tmp, { recursive: true, force: true });
+  fs.mkdirSync(tmp, { recursive: true });
   try {
     const appDir = path.join(tmp, '1.56.0', 'resources', 'versions', '1.56.0', 'app');
     fs.mkdirSync(path.join(appDir, 'source', 'preload'), { recursive: true });
     fs.mkdirSync(path.join(appDir, 'webapp'), { recursive: true });
-    fs.writeFileSync(path.join(appDir, 'source/preload/index.js'), 'console.log("preload");\n');
+    fs.writeFileSync(path.join(appDir, 'source/preload/index.js'), 'console.log("preload-v1");\n');
     fs.writeFileSync(path.join(appDir, 'webapp/index.html'), '<html><head></head><body></body></html>\n');
-    fs.writeFileSync(path.join(appDir, 'index.js'), 'console.log("main");\n');
-    fs.writeFileSync(path.join(appDir, 'env.js'), "module.exports = { ELECTRON_ENV: 'prod' };\n");
+    fs.writeFileSync(path.join(appDir, 'index.js'), 'console.log("main-v1");\n');
+    fs.writeFileSync(path.join(appDir, 'env.js'), '{ "ELECTRON_ENV" : "local", "other": "本地" }\n');
 
     const install = {
       installRoot: tmp,
@@ -191,15 +204,34 @@ async function testReinstall() {
     };
 
     await installPatches(install);
-    assert(readPatchState(appDir).installed, '首次安装后应为已安装');
+    assert(JSON.parse(fs.readFileSync(path.join(appDir, 'env.js'), 'utf8')).ELECTRON_ENV === 'prod',
+      'TS Loader 应保留有效 JSON 并修正带双引号的环境字段');
+    const afterInstall = readPatchState(appDir);
+    assert(afterInstall.installed && afterInstall.indexPatched, '首次安装后应包含主进程补丁并标记为已安装');
     const loaderAfterInstall = fs.readFileSync(path.join(appDir, 'betterheyboxchat/loader.js'), 'utf8');
 
+    // 模拟损坏的 install.json 与热修后的 preload/index.js
+    fs.writeFileSync(path.join(appDir, 'betterheyboxchat/install.json'), '{broken-json', 'utf8');
+    assert(readPatchState(appDir).installed, 'install.json 损坏不应导致 readPatchState 崩溃');
+
     fs.writeFileSync(path.join(appDir, 'betterheyboxchat/loader.js'), '// stale\n');
+    fs.writeFileSync(
+      path.join(appDir, 'source/preload/index.js'),
+      'console.log("preload-hotfix-v2");\n\n// BetterHeyboxChat:begin\nrequire("../../betterheyboxchat/preload-bridge.js");\n// BetterHeyboxChat:end\n',
+    );
+    fs.writeFileSync(
+      path.join(appDir, 'index.js'),
+      '// BetterHeyboxChat:begin\nrequire("./betterheyboxchat/main-bridge.js");\n// BetterHeyboxChat:end\n\nconsole.log("main-hotfix-v2");\n',
+    );
     await reinstallPatches(install);
     assert(readPatchState(appDir).installed, '重装后应仍为已安装');
     const loaderAfterReinstall = fs.readFileSync(path.join(appDir, 'betterheyboxchat/loader.js'), 'utf8');
     assert(loaderAfterReinstall === loaderAfterInstall, '重装应覆盖运行时文件');
     assert(!loaderAfterReinstall.includes('stale'), '重装不应留下旧 runtime');
+    const preloadAfterReinstall = fs.readFileSync(path.join(appDir, 'source/preload/index.js'), 'utf8');
+    const mainAfterReinstall = fs.readFileSync(path.join(appDir, 'index.js'), 'utf8');
+    assert(preloadAfterReinstall.includes('preload-hotfix-v2'), '重装应保留热修后的 preload 代码');
+    assert(mainAfterReinstall.includes('main-hotfix-v2'), '重装应保留热修后的 index.js 代码');
 
     await uninstallPatches(appDir);
     assert(!readPatchState(appDir).installed, '卸载后应为未安装');
@@ -212,17 +244,17 @@ async function testReinstall() {
       '<html><head><script defer="defer" src="js/new.js"></script></head><body></body></html>\n',
     );
     await installPatches(install);
+    // 新旧资源并存时重装也应保留新 HTML
     fs.writeFileSync(path.join(appDir, 'webapp', 'js', 'newer.js'), 'newer');
-    fs.rmSync(path.join(appDir, 'webapp', 'js', 'new.js'));
     fs.writeFileSync(
       path.join(appDir, 'webapp', 'index.html'),
       '<html><head><!-- BetterHeyboxChat:begin --><script src="../betterheyboxchat/webpack-hook.js"></script><script src="../betterheyboxchat/loader.js"></script><script defer="defer" src="js/newer.js"></script></head><body></body></html>\n',
     );
     await reinstallPatches(install);
-    const htmlAfterHotfixReinstall = fs.readFileSync(path.join(appDir, 'webapp', 'index.html'), 'utf8');
-    assert(htmlAfterHotfixReinstall.includes('js/newer.js'), '重装应保留热更新后的入口');
-    assert(!htmlAfterHotfixReinstall.includes('js/new.js'), '重装不应回滚到已删除的入口');
-    assert(htmlAfterHotfixReinstall.includes('BetterHeyboxChat'), '重装后应重新注入');
+    const htmlAfterCoexistReinstall = fs.readFileSync(path.join(appDir, 'webapp', 'index.html'), 'utf8');
+    assert(htmlAfterCoexistReinstall.includes('js/newer.js'), '新旧资源并存时重装应保留热更新后的入口');
+    assert(!htmlAfterCoexistReinstall.includes('js/new.js'), '新旧资源并存时重装不应回滚到旧入口');
+    assert(htmlAfterCoexistReinstall.includes('BetterHeyboxChat'), '重装后应重新注入');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -249,34 +281,114 @@ async function testClientCompat() {
 }
 
 function testHotfixHtmlBackup() {
-  const patchGuard = require('../runtime/lib/patch-guard.js');
   const tmp = path.join(root, '.tmp-ci-hotfix-html');
   fs.rmSync(tmp, { recursive: true, force: true });
-  const appDir = path.join(tmp, 'app');
-  const webapp = path.join(appDir, 'webapp');
-  fs.mkdirSync(path.join(webapp, 'js'), { recursive: true });
-  fs.mkdirSync(path.join(appDir, 'betterheyboxchat', '.backup', 'webapp'), { recursive: true });
-  fs.mkdirSync(path.join(appDir, 'source', 'preload'), { recursive: true });
-  fs.writeFileSync(path.join(webapp, 'js', 'new.js'), 'new');
-  fs.writeFileSync(path.join(appDir, 'source', 'preload', 'index.js'), 'console.log("preload");\n');
-  fs.writeFileSync(path.join(appDir, 'index.js'), 'console.log("main");\n');
-  const official = '<html><head><script defer="defer" src="js/new.js"></script></head><body></body></html>';
-  fs.writeFileSync(path.join(webapp, 'index.html'), official);
-  fs.writeFileSync(
-    path.join(appDir, 'betterheyboxchat', '.backup', 'webapp', 'index.html'),
-    '<html><head><script defer="defer" src="js/old.js"></script></head><body></body></html>',
-  );
+  try {
+    const appDir = path.join(tmp, 'app');
+    const webapp = path.join(appDir, 'webapp');
+    fs.mkdirSync(path.join(webapp, 'js'), { recursive: true });
+    fs.mkdirSync(path.join(appDir, 'betterheyboxchat', '.backup', 'webapp'), { recursive: true });
+    fs.mkdirSync(path.join(appDir, 'source', 'preload'), { recursive: true });
+    fs.writeFileSync(path.join(webapp, 'js', 'new.js'), 'new');
+    fs.writeFileSync(path.join(appDir, 'source', 'preload', 'index.js'), 'console.log("preload-new");\n');
+    fs.writeFileSync(path.join(appDir, 'index.js'), 'console.log("main-new");\n');
+    const official = '<html><head><script defer="defer" src="js/new.js"></script></head><body></body></html>';
+    fs.writeFileSync(path.join(webapp, 'index.html'), official);
+    fs.writeFileSync(
+      path.join(appDir, 'betterheyboxchat', '.backup', 'webapp', 'index.html'),
+      '<html><head><script defer="defer" src="js/old.js"></script></head><body></body></html>',
+    );
 
-  const result = patchGuard.ensurePatches(appDir);
-  const backup = fs.readFileSync(path.join(appDir, 'betterheyboxchat', '.backup', 'webapp', 'index.html'), 'utf8');
-  const live = fs.readFileSync(path.join(webapp, 'index.html'), 'utf8');
-  assert(result.htmlBackupRefreshed === true, '过期 index.html 备份应被换成当前页面');
-  assert(backup.includes('js/new.js'), '备份应指向热更新后的入口');
-  assert(!backup.includes('js/old.js'), '备份不应保留已删除的入口');
-  assert(!backup.includes('BetterHeyboxChat'), '备份应是去掉注入后的官方页面');
-  assert(live.includes('BetterHeyboxChat'), '当前页面应补回注入');
-  assert(live.includes('js/new.js'), '当前页面应保留热更新后的入口');
+    const result = patchGuard.ensurePatches(appDir);
+    const backup = fs.readFileSync(path.join(appDir, 'betterheyboxchat', '.backup', 'webapp', 'index.html'), 'utf8');
+    const preloadBackup = fs.readFileSync(
+      path.join(appDir, 'betterheyboxchat', '.backup', 'source', 'preload', 'index.js'),
+      'utf8',
+    );
+    const live = fs.readFileSync(path.join(webapp, 'index.html'), 'utf8');
+    assert(result.htmlBackupRefreshed === true, '过期 index.html 备份应被换成当前页面');
+    assert(result.jsBackupRefreshed === true, 'JS 备份应同步保鲜');
+    assert(preloadBackup.includes('preload-new') && !preloadBackup.includes('BetterHeyboxChat'), 'preload 备份应为干净新版');
+    assert(backup.includes('js/new.js'), '备份应指向热更新后的入口');
+    assert(!backup.includes('js/old.js'), '备份不应保留已删除的入口');
+    assert(!backup.includes('BetterHeyboxChat'), '备份应是去掉注入后的官方页面');
+    assert(live.includes('BetterHeyboxChat'), '当前页面应补回注入');
+    assert(live.includes('js/new.js'), '当前页面应保留热更新后的入口');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+async function testSecurityAndGuards() {
+  const tmp = path.join(root, '.tmp-ci-guards');
   fs.rmSync(tmp, { recursive: true, force: true });
+  const prevProfile = process.env.BETTERHEYBOXCHAT_PROFILE;
+  process.env.BETTERHEYBOXCHAT_PROFILE = path.join(tmp, 'profile');
+  try {
+    // 1. 插件目录路径穿越拦截
+    const badInstall = pluginStore.installPreview({
+      ok: true,
+      manifest: { id: '..\\escape', name: 'bad', version: '1.0.0', entry: 'index.js' },
+      files: { 'index.js': Buffer.from('1') },
+    });
+    assert(!badInstall.ok, 'installPreview 应拒绝非法插件 id');
+    assert(pluginStore.readUserFile('..\\escape', 'index.js') === null, 'readUserFile 应拒绝路径穿越 id');
+    assert(pluginStore.readUserFile('valid-id', '../outside.js') === null, 'readUserFile 应拒绝路径穿越 rel');
+
+    // 2. 带 v 前缀的客户端版本比较
+    assert(pluginPackage.compareClientVersion('v1.61.0', '1.56.0'), 'compareClientVersion 应兼容前导 v');
+    assert(!pluginPackage.compareClientVersion('v1.55.0', '1.56.0'), 'compareClientVersion 应拒绝低于下限的版本');
+
+    // 3. 屏蔽更新双开关独立判断与卸载自动失效
+    assert(
+      patchGuard.shouldBlockUpdateApi({ client: false, hotfix: true }, 'https://api.xiaoheihe.cn/chatroom/v2/settings/version/update/check') === false,
+      '仅开启屏蔽热更新时不应阻断完整更新 check 接口',
+    );
+    assert(
+      patchGuard.shouldBlockUpdateApi({ client: false, hotfix: true }, 'https://api.xiaoheihe.cn/chatroom/v2/settings/version/content') === true,
+      '开启屏蔽热更新时应阻断热更新 content 接口',
+    );
+    const runtimeDir = path.join(tmp, 'runtime');
+    patchGuard.writeBlockFlags(runtimeDir, { client: true, hotfix: true });
+    const flagsWithoutPlugin = patchGuard.readBlockFlags(runtimeDir);
+    assert(
+      flagsWithoutPlugin.client === false && flagsWithoutPlugin.hotfix === false,
+      '未安装 block-update 插件时 readBlockFlags 应返回全 false',
+    );
+
+    // 4. 自更新强制 64 位 SHA-256 与未校验安装包拒启动
+    let rejectedShortSha = false;
+    try {
+      await selfUpdate.downloadInstaller({
+        manifest: {
+          version: '1.1.0',
+          channel: 'release',
+          tag: 'v1.1.0',
+          artifact: 'bhchat-installer-1.1.0.exe',
+          sha256: '',
+        },
+      });
+    } catch {
+      rejectedShortSha = true;
+    }
+    assert(rejectedShortSha, 'downloadInstaller 应拒绝缺失 64 位 sha256 的清单');
+    const launchRes = selfUpdate.launchInstaller(path.join(tmp, 'unverified.exe'), tmp);
+    assert(launchRes && launchRes.ok === false, 'launchInstaller 应拒绝启动未经校验的安装包');
+
+    // 5. 插件货架镜像优先 raw 且遵守 localDebug=false
+    const bases = pluginRegistry.resolveCandidateBases('https://gh.qmqaq.top/');
+    assert(bases.length >= 2 && bases[0].includes('raw.githubusercontent.com'), '镜像应优先回源 raw 地址');
+    const localIgnored = await pluginRegistry.fetchRegistry({
+      localDebug: false,
+      localRoot: path.join(tmp, 'nonexistent-local-root'),
+      fetch: () => Promise.resolve(Buffer.from(JSON.stringify({ version: 1, plugins: [] }))),
+    });
+    assert(localIgnored.ok, 'localDebug 为 false 时应忽略残留的 localRoot');
+  } finally {
+    if (prevProfile === undefined) delete process.env.BETTERHEYBOXCHAT_PROFILE;
+    else process.env.BETTERHEYBOXCHAT_PROFILE = prevProfile;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 function testMarketplaceLayout() {
@@ -296,6 +408,8 @@ const steps = [
   ['cli-help', testCliHelp],
   ['reinstall', testReinstall],
   ['hotfix-html-backup', testHotfixHtmlBackup],
+  ['security-and-guards', testSecurityAndGuards],
+  ['failure-recovery', () => import('./test-failure-recovery.mjs').then(m => m.run())],
   ['client-compat', testClientCompat],
   ['marketplace-layout', testMarketplaceLayout],
 ];

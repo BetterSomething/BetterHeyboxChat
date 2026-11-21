@@ -21,11 +21,24 @@ var DEFAULT_THREADS = 4;
 var MAX_THREADS = 8;
 var MIN_PART_BYTES = 256 * 1024;
 
+var verifiedInstallers = new Map();
+var activeDownloadPromise = null;
+var activeDownloadArtifact = '';
+
 function normalizeMirrorPrefix(mirror) {
   var raw = String(mirror || '').trim();
   if (!raw) raw = DEFAULT_MIRROR;
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
     raw = 'https://' + raw.replace(/^\/+/, '');
+  }
+  try {
+    var parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return DEFAULT_MIRROR;
+    }
+    raw = parsed.href;
+  } catch (err) {
+    return DEFAULT_MIRROR;
   }
   if (raw.charAt(raw.length - 1) !== '/') raw += '/';
   return raw;
@@ -35,8 +48,12 @@ function joinMirrorUrl(mirror, target) {
   return normalizeMirrorPrefix(mirror) + String(target || '').replace(/^\/+/, '');
 }
 
+function directManifestUrl(channel) {
+  return channel === 'release' ? LATEST_MANIFEST : DEV_MANIFEST;
+}
+
 function manifestUrl(channel, mirror) {
-  return joinMirrorUrl(mirror, channel === 'release' ? LATEST_MANIFEST : DEV_MANIFEST);
+  return joinMirrorUrl(mirror, directManifestUrl(channel));
 }
 
 function apiUrl(channel) {
@@ -45,6 +62,14 @@ function apiUrl(channel) {
 
 function installerUrl(manifest, mirror) {
   if (!manifest || !manifest.tag || !manifest.artifact) return '';
+  if (
+    !/^[A-Za-z0-9._-]+$/.test(String(manifest.tag)) ||
+    String(manifest.tag).indexOf('..') !== -1 ||
+    !/^bhchat-installer-[A-Za-z0-9._-]+\.exe$/.test(String(manifest.artifact)) ||
+    String(manifest.artifact).indexOf('..') !== -1
+  ) {
+    return '';
+  }
   return joinMirrorUrl(mirror, REPO_DOWNLOAD + manifest.tag + '/' + manifest.artifact);
 }
 
@@ -64,16 +89,18 @@ function parseSemver(value) {
 }
 
 function normalizeSha(value) {
-  return String(value || '')
+  var cleaned = String(value || '')
     .trim()
     .toLowerCase()
-    .replace(/[^0-9a-f]/g, '');
+    .replace(/^sha256:/, '');
+  if (!/^[0-9a-f]+$/.test(cleaned)) return '';
+  return cleaned;
 }
 
 function shaEqual(a, b) {
   var left = normalizeSha(a);
   var right = normalizeSha(b);
-  if (left.length < 7 || right.length < 7) return false;
+  if (!/^[0-9a-f]{7,64}$/.test(left) || !/^[0-9a-f]{7,64}$/.test(right)) return false;
   var len = Math.min(left.length, right.length);
   return left.slice(0, len) === right.slice(0, len);
 }
@@ -105,10 +132,12 @@ function isIgnored(ignored, remote) {
 }
 
 function normalizeSha256(value) {
-  return String(value || '')
+  var cleaned = String(value || '')
     .trim()
     .toLowerCase()
     .replace(/^sha256:/, '');
+  if (!cleaned) return '';
+  return /^[0-9a-f]+$/.test(cleaned) ? cleaned : '';
 }
 
 function parseManifest(raw) {
@@ -126,8 +155,16 @@ function parseManifest(raw) {
   var artifact = String(src.artifact || '').trim();
   var tag = String(src.tag || '').trim() || (channel === 'release' ? 'v' + version : 'dev');
   if (!version || !artifact) return { ok: false, error: 'update.json 缺少 version/artifact' };
-  if (!/^bhchat-installer-[A-Za-z0-9._-]+\.exe$/.test(artifact)) {
+  if (
+    artifact.indexOf('/') !== -1 ||
+    artifact.indexOf('\\') !== -1 ||
+    artifact.indexOf('..') !== -1 ||
+    !/^bhchat-installer-[A-Za-z0-9._-]+\.exe$/.test(artifact)
+  ) {
     return { ok: false, error: '安装包文件名不合法' };
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(tag) || tag.indexOf('..') !== -1) {
+    return { ok: false, error: 'Release tag 不合法' };
   }
   return {
     ok: true,
@@ -148,7 +185,9 @@ function pickInstallerAsset(assets) {
   var list = Array.isArray(assets) ? assets : [];
   for (var i = 0; i < list.length; i++) {
     var name = String((list[i] && list[i].name) || '');
-    if (/^bhchat-installer-[A-Za-z0-9._-]+\.exe$/.test(name)) return list[i];
+    if (name.indexOf('..') === -1 && /^bhchat-installer-[A-Za-z0-9._-]+\.exe$/.test(name)) {
+      return list[i];
+    }
   }
   return null;
 }
@@ -177,8 +216,48 @@ function manifestFromGithubApi(apiJson, channel) {
 }
 
 function resolveInstallRoot(appDir) {
+  var fs = require('fs');
   var path = require('path');
   var resolved = path.resolve(String(appDir || ''));
+
+  // 1) 优先匹配标准结构 .../<verDir>/resources/versions/<innerVer>/app -> 返回 <verDir> 的上一级安装根目录
+  var cur = resolved;
+  for (var step = 0; step < 6; step++) {
+    var baseName = path.basename(cur).toLowerCase();
+    var p1 = path.dirname(cur);
+    var p2 = path.dirname(p1);
+    var p3 = path.dirname(p2);
+    var p4 = path.dirname(p3);
+    var p5 = path.dirname(p4);
+    if (
+      baseName === 'app' &&
+      path.basename(p2).toLowerCase() === 'versions' &&
+      path.basename(p3).toLowerCase() === 'resources' &&
+      p5 &&
+      p5 !== p4
+    ) {
+      return p5;
+    }
+    if (p1 === cur) break;
+    cur = p1;
+  }
+
+  // 2) 向上查找包含 HeyboxChat.exe 的祖先目录（若其父目录也有 HeyboxChat.exe 则取外层安装根）
+  var exeHit = '';
+  cur = resolved;
+  for (var depth = 0; depth < 8; depth++) {
+    try {
+      if (fs.existsSync(path.join(cur, 'HeyboxChat.exe'))) {
+        exeHit = cur;
+      }
+    } catch (err) {}
+    var parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  if (exeHit) return exeHit;
+
+  // 3) 回退默认上推 5 级
   return path.resolve(resolved, '..', '..', '..', '..', '..');
 }
 
@@ -209,45 +288,91 @@ function requestResponse(url, opts) {
   var redirects = opts.redirects || 0;
   var extraHeaders = opts.headers || {};
   return new Promise(function (resolve, reject) {
-    var href = String(url || '');
-    if (!/^https?:\/\//i.test(href)) {
-      reject(new Error('非法下载地址'));
+    var settled = false;
+    function doneResolve(val) {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    }
+    function doneReject(err) {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    }
+    var parsedUrl;
+    try {
+      parsedUrl = new URL(String(url || ''));
+    } catch (err) {
+      doneReject(new Error('非法下载地址'));
       return;
     }
-    var lib = href.indexOf('https:') === 0 ? require('https') : require('http');
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      doneReject(new Error('非法下载地址'));
+      return;
+    }
+    var href = parsedUrl.toString();
+    var lib = parsedUrl.protocol === 'https:' ? require('https') : require('http');
     var headers = { 'User-Agent': USER_AGENT, Accept: opts.accept || '*/*' };
     Object.keys(extraHeaders).forEach(function (key) {
       if (extraHeaders[key] != null) headers[key] = extraHeaders[key];
     });
     var reqOpts = { timeout: timeout, headers: headers };
-    if (opts.agent) reqOpts.agent = opts.agent;
+    if (opts.agent && parsedUrl.protocol === 'https:') reqOpts.agent = opts.agent;
     var req = lib.get(href, reqOpts, function (res) {
       var loc = res.headers && res.headers.location;
-      if (res.statusCode >= 300 && res.statusCode < 400 && loc && redirects < 5) {
+      if (
+        (res.statusCode === 301 ||
+          res.statusCode === 302 ||
+          res.statusCode === 303 ||
+          res.statusCode === 307 ||
+          res.statusCode === 308) &&
+        loc
+      ) {
         res.resume();
-        resolve(requestResponse(loc, Object.assign({}, opts, { redirects: redirects + 1 })));
+        if (redirects >= 5) {
+          doneReject(new Error('重定向次数过多'));
+          return;
+        }
+        var nextUrl;
+        try {
+          nextUrl = new URL(loc, href);
+        } catch (err) {
+          doneReject(new Error('非法重定向地址'));
+          return;
+        }
+        if (parsedUrl.protocol === 'https:' && nextUrl.protocol === 'http:') {
+          doneReject(new Error('禁止 HTTPS 重定向降级为 HTTP'));
+          return;
+        }
+        if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
+          doneReject(new Error('非法重定向协议'));
+          return;
+        }
+        settled = true;
+        resolve(requestResponse(nextUrl.toString(), Object.assign({}, opts, { redirects: redirects + 1 })));
         return;
       }
       if (opts.allowStatuses) {
         var allowed = opts.allowStatuses.indexOf(res.statusCode) >= 0;
         if (!allowed) {
           res.resume();
-          reject(new Error('下载失败 HTTP ' + res.statusCode));
+          doneReject(new Error('下载失败 HTTP ' + res.statusCode));
           return;
         }
       } else if (res.statusCode !== 200) {
         res.resume();
-        reject(new Error('下载失败 HTTP ' + res.statusCode));
+        doneReject(new Error('下载失败 HTTP ' + res.statusCode));
         return;
       }
       var chunks = [];
       var received = 0;
       var announced = parseInt(res.headers['content-length'], 10) || 0;
       res.on('data', function (chunk) {
+        if (settled) return;
         received += chunk.length;
         if (received > maxBytes) {
           req.destroy();
-          reject(new Error('文件过大'));
+          doneReject(new Error('文件过大'));
           return;
         }
         if (typeof opts.onProgress === 'function') {
@@ -255,8 +380,12 @@ function requestResponse(url, opts) {
         }
         chunks.push(chunk);
       });
+      res.on('error', function (err) {
+        doneReject(err);
+      });
       res.on('end', function () {
-        resolve({
+        if (settled) return;
+        doneResolve({
           statusCode: res.statusCode,
           headers: res.headers || {},
           buffer: Buffer.concat(chunks),
@@ -264,10 +393,12 @@ function requestResponse(url, opts) {
       });
     });
     if (opts.onRequest) opts.onRequest(req);
-    req.on('error', reject);
+    req.on('error', function (err) {
+      doneReject(err);
+    });
     req.on('timeout', function () {
       req.destroy();
-      reject(new Error('下载超时'));
+      doneReject(new Error('下载超时'));
     });
   });
 }
@@ -375,12 +506,53 @@ function downloadRanged(url, total, threads, opts) {
     });
 }
 
+function isFullSha256(val) {
+  return /^[0-9a-f]{64}$/.test(String(val || ''));
+}
+
+function mergeOfficialManifest(apiParsed, jsonParsed) {
+  if (apiParsed && apiParsed.ok && jsonParsed && jsonParsed.ok) {
+    var apiMan = apiParsed.manifest;
+    var jsonMan = jsonParsed.manifest;
+    if (jsonMan.artifact === apiMan.artifact && jsonMan.tag === apiMan.tag) {
+      var merged = Object.assign({}, jsonMan);
+      if (isFullSha256(apiMan.sha256)) {
+        merged.sha256 = apiMan.sha256;
+      }
+      if (!merged.notes && apiMan.notes) {
+        merged.notes = apiMan.notes;
+      }
+      if (!merged.publishedAt && apiMan.publishedAt) {
+        merged.publishedAt = apiMan.publishedAt;
+      }
+      return { ok: true, manifest: merged };
+    }
+  }
+  if (apiParsed && apiParsed.ok && isFullSha256(apiParsed.manifest.sha256)) {
+    return apiParsed;
+  }
+  if (jsonParsed && jsonParsed.ok) {
+    if (apiParsed && apiParsed.ok && isFullSha256(apiParsed.manifest.sha256)) {
+      jsonParsed.manifest.sha256 = apiParsed.manifest.sha256;
+    }
+    return jsonParsed;
+  }
+  if (apiParsed && apiParsed.ok) {
+    return apiParsed;
+  }
+  return null;
+}
+
 function fetchManifest(opts) {
   opts = opts || {};
   var channel = opts.channel === 'release' ? 'release' : 'dev';
   var mirror = opts.mirror || DEFAULT_MIRROR;
-  function fromApi() {
-    return requestBuffer(apiUrl(channel), { accept: 'application/vnd.github+json' }).then(function (buf) {
+
+  function fetchOfficialApi() {
+    return requestBuffer(apiUrl(channel), {
+      accept: 'application/vnd.github+json',
+      timeout: 15000,
+    }).then(function (buf) {
       var json;
       try {
         json = JSON.parse(buf.toString('utf8'));
@@ -391,13 +563,59 @@ function fetchManifest(opts) {
     });
   }
 
-  return requestBuffer(manifestUrl(channel, mirror), { accept: 'application/json' })
-    .then(function (buf) {
-      var parsed = parseManifest(buf.toString('utf8'));
-      return parsed.ok ? parsed : fromApi();
-    })
-    .catch(function () {
-      return fromApi();
+  function fetchUpdateJson(url, timeoutMs) {
+    return requestBuffer(url, {
+      accept: 'application/json',
+      timeout: timeoutMs || 15000,
+    }).then(function (buf) {
+      return parseManifest(buf.toString('utf8'));
+    });
+  }
+
+  var apiResult = null;
+  var lastErr = null;
+
+  return fetchOfficialApi()
+    .then(
+      function (parsed) {
+        if (parsed && parsed.ok) {
+          apiResult = parsed;
+        }
+        // 继续尝试官方 update.json 以补齐完整更新说明或 sha256（若 API 无 digest）
+        return fetchUpdateJson(directManifestUrl(channel), 12000).catch(function (err) {
+          lastErr = err;
+          return null;
+        });
+      },
+      function (err) {
+        lastErr = err;
+        return fetchUpdateJson(directManifestUrl(channel), 15000).catch(function (directErr) {
+          lastErr = directErr;
+          return null;
+        });
+      },
+    )
+    .then(function (directParsed) {
+      var merged = mergeOfficialManifest(apiResult, directParsed);
+      if (merged && merged.ok && isFullSha256(merged.manifest.sha256)) {
+        return merged;
+      }
+      // 当官方直连均因网络问题失败（或官方 API 缺少 sha256 且直连 update.json 不可达）时，回退加速镜像
+      return fetchUpdateJson(manifestUrl(channel, mirror), 20000)
+        .then(function (mirrorParsed) {
+          if (apiResult && apiResult.ok) {
+            var combined = mergeOfficialManifest(apiResult, mirrorParsed);
+            if (combined && combined.ok) return combined;
+          }
+          if (mirrorParsed && mirrorParsed.ok) return mirrorParsed;
+          if (merged && merged.ok) return merged;
+          return mirrorParsed || { ok: false, error: '获取更新清单失败' };
+        })
+        .catch(function (mirrorErr) {
+          if (merged && merged.ok) return merged;
+          var errObj = mirrorErr || lastErr;
+          return { ok: false, error: (errObj && errObj.message) || String(errObj || '检查更新失败') };
+        });
     })
     .catch(function (err) {
       return { ok: false, error: (err && err.message) || String(err) };
@@ -415,14 +633,41 @@ function createDownloadAgent(threads) {
 
 function downloadInstaller(opts) {
   opts = opts || {};
-  var manifest = opts.manifest;
-  if (!manifest) return Promise.reject(new Error('缺少清单'));
+  if (!opts.manifest) return Promise.reject(new Error('缺少清单'));
+  var parsed = parseManifest(opts.manifest);
+  if (!parsed.ok) {
+    return Promise.reject(new Error(parsed.error || '更新清单无效'));
+  }
+  var manifest = parsed.manifest;
+  if (!isFullSha256(manifest.sha256)) {
+    return Promise.reject(new Error('安装包缺少有效的 SHA-256 校验值'));
+  }
+
+  if (activeDownloadPromise) {
+    if (activeDownloadArtifact === manifest.artifact + ':' + manifest.sha256) {
+      return activeDownloadPromise;
+    }
+    return Promise.reject(new Error('已有更新正在下载中'));
+  }
+
   var url = installerUrl(manifest, opts.mirror || DEFAULT_MIRROR);
   if (!url) return Promise.reject(new Error('安装包地址无效'));
   var fs = require('fs');
   var path = require('path');
-  var dir = tempDir();
-  var dest = path.join(dir, manifest.artifact);
+  var dir = path.resolve(tempDir());
+  var dest = path.resolve(dir, manifest.artifact);
+  var rel = path.relative(dir, dest);
+  if (
+    !rel ||
+    rel.indexOf('..') === 0 ||
+    path.isAbsolute(rel) ||
+    rel.indexOf(path.sep) !== -1 ||
+    rel.indexOf('/') !== -1 ||
+    rel.indexOf('\\') !== -1
+  ) {
+    return Promise.reject(new Error('安装包目标路径不安全'));
+  }
+
   var threads = Math.max(1, Math.min(MAX_THREADS, parseInt(opts.threads, 10) || DEFAULT_THREADS));
   var agent = createDownloadAgent(threads);
   var common = {
@@ -433,14 +678,28 @@ function downloadInstaller(opts) {
   };
   function writeBuf(buf) {
     var actual = sha256Buffer(buf);
-    if (manifest.sha256 && actual !== manifest.sha256) {
+    if (actual !== manifest.sha256) {
       throw new Error('安装包校验失败');
     }
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(dest, buf);
-    return dest;
+    var tmpFile =
+      dest + '.part-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+    fs.writeFileSync(tmpFile, buf);
+    try {
+      fs.renameSync(tmpFile, dest);
+    } catch (renameErr) {
+      fs.writeFileSync(dest, buf);
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch (e) {}
+    }
+    var resolvedDest = path.resolve(dest);
+    verifiedInstallers.set(resolvedDest, manifest.sha256);
+    return resolvedDest;
   }
-  return probeRangeSupport(url, common)
+
+  activeDownloadArtifact = manifest.artifact + ':' + manifest.sha256;
+  activeDownloadPromise = probeRangeSupport(url, common)
     .then(function (probe) {
       if (probe.ranged && probe.total > 0 && probe.total <= MAX_INSTALLER_BYTES) {
         return downloadRanged(url, probe.total, threads, common);
@@ -452,21 +711,27 @@ function downloadInstaller(opts) {
     })
     .then(writeBuf)
     .finally(function () {
+      activeDownloadPromise = null;
+      activeDownloadArtifact = '';
       if (agent && typeof agent.destroy === 'function') agent.destroy();
     });
+
+  return activeDownloadPromise;
 }
 
 function cleanupOldInstallers(keepName) {
   var fs = require('fs');
   var path = require('path');
-  var dir = tempDir();
+  var dir = path.resolve(tempDir());
   try {
     if (!fs.existsSync(dir)) return;
     fs.readdirSync(dir).forEach(function (name) {
       if (keepName && name === keepName) return;
       if (!/^bhchat-installer-/.test(name)) return;
+      var target = path.resolve(dir, name);
       try {
-        fs.unlinkSync(path.join(dir, name));
+        fs.unlinkSync(target);
+        verifiedInstallers.delete(target);
       } catch (err) {}
     });
   } catch (err) {}
@@ -476,24 +741,63 @@ function quoteCmdArg(value) {
   return '"' + String(value).replace(/"/g, '""') + '"';
 }
 
+function isSafeCmdValue(value) {
+  return !/[\r\n\0&|<>^%]/.test(String(value || ''));
+}
+
 function launchInstaller(exePath, installRoot) {
-  var spawn = require('child_process').spawn;
+  var fs = require('fs');
+  var path = require('path');
+  if (!exePath || typeof exePath !== 'string' || !exePath.trim()) {
+    return { ok: false, error: '拒绝启动未经校验的安装包' };
+  }
+  var resolved = path.resolve(String(exePath));
+  if (!verifiedInstallers.has(resolved)) {
+    return { ok: false, error: '拒绝启动未经校验的安装包' };
+  }
+  try {
+    var stat = fs.lstatSync(resolved);
+    if (!stat.isFile() || stat.size > MAX_INSTALLER_BYTES ||
+        sha256Buffer(fs.readFileSync(resolved)) !== verifiedInstallers.get(resolved)) {
+      throw new Error('安装包已改变');
+    }
+  } catch (err) {
+    verifiedInstallers.delete(resolved);
+    return { ok: false, error: '安装包校验失败，请重新下载' };
+  }
+  if (!isSafeCmdValue(resolved)) {
+    return { ok: false, error: '安装包路径包含非法字符' };
+  }
+
   var args = ['--reinstall', '--yes'];
-  if (installRoot) args.push('--path', String(installRoot));
-  // 安装器里是 taskkill /F /IM HeyboxChat.exe /T。直接 spawn 的话安装器仍挂在
-  // 黑盒语音的进程树上，/T 会连安装器一起杀掉，文件没写完进程就没了。
-  // 交给 cmd 的 start：cmd 拉起安装器后立即退出，安装器的父进程随之消失，
-  // 不再出现在 taskkill 的进程树里。detached 只能脱离控制台/进程组，改不了 PPID，
-  // 所以这里必须走 start。
-  var command = 'start "" ' + [String(exePath)].concat(args).map(quoteCmdArg).join(' ');
-  var child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', command], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-    windowsVerbatimArguments: true,
-  });
-  child.unref();
-  return { ok: true };
+  if (installRoot != null && String(installRoot).trim() !== '') {
+    var rootStr = path.resolve(String(installRoot));
+    if (!isSafeCmdValue(rootStr) || !fs.existsSync(rootStr)) {
+      return { ok: false, error: '安装目录不存在或包含非法字符' };
+    }
+    args.push('--path', rootStr);
+  }
+
+  var spawn = require('child_process').spawn;
+  // 安装器会按进程镜像名（HeyboxChat.exe）关闭客户端进程以释放文件锁。
+  // 通过 cmd /c start "" 异步拉起独立进程，使安装器脱离当前客户端控制台与作业对象，
+  // 避免客户端主进程退出时连带终止尚未写完文件的安装器进程。
+  var command = 'start "" ' + [resolved].concat(args).map(quoteCmdArg).join(' ');
+  try {
+    var child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', command], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    });
+    child.on('error', function (err) {
+      console.warn('[BetterHeyboxChat] launchInstaller child error:', err);
+    });
+    child.unref();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || String(err) };
+  }
 }
 
 module.exports = {
