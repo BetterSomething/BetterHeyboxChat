@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { promisify, TextDecoder } from 'node:util';
 import {
   HEYBOX_DISPLAY_NAME_HINTS,
   PROGRAM_FILES_FOLDERS,
@@ -15,6 +15,7 @@ import type { ClientInstall } from './types.js';
 const execFileAsync = promisify(execFile);
 
 const SEMVER_DIR = /^\d+\.\d+\.\d+$/;
+const REG_STRING_SPLIT = /\s+REG_(?:EXPAND_)?SZ\s+/i;
 
 export function stripIconIndex(value: string): string {
   const trimmed = value.trim().replace(/^"|"$/g, '').trim();
@@ -23,6 +24,46 @@ export function stripIconIndex(value: string): string {
     return trimmed.slice(0, comma).trim().replace(/^"|"$/g, '');
   }
   return trimmed;
+}
+
+export function expandEnvVars(value: string): string {
+  return value.replace(/%([^%]+)%/g, (full, name: string) => {
+    const direct = process.env[name];
+    if (direct !== undefined) return direct;
+    const upper = name.toUpperCase();
+    for (const [key, val] of Object.entries(process.env)) {
+      if (key.toUpperCase() === upper && val !== undefined) {
+        return val;
+      }
+    }
+    return full;
+  });
+}
+
+function decodeRegOutput(buf: Buffer): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    return new TextDecoder('gbk').decode(buf);
+  }
+}
+
+async function execRegQuery(key: string): Promise<string> {
+  const { stdout } = await execFileAsync('reg', ['query', key], {
+    encoding: 'buffer',
+    windowsHide: true,
+    timeout: 5000,
+  });
+  return decodeRegOutput(stdout);
+}
+
+function extractRegStringValue(line: string): string | undefined {
+  const match = REG_STRING_SPLIT.exec(line);
+  if (!match) {
+    if (/\s+REG_(?:EXPAND_)?SZ$/i.test(line)) return '';
+    return undefined;
+  }
+  return line.slice(match.index + match[0].length).trim();
 }
 
 function heyboxUnder(base: string): string {
@@ -40,7 +81,13 @@ function mountedDriveLetters(): string[] {
   const out: string[] = [];
   for (let code = 67; code <= 90; code += 1) {
     const letter = String.fromCharCode(code);
-    if (fs.existsSync(`${letter}:\\`)) out.push(letter);
+    try {
+      if (fs.existsSync(`${letter}:\\`) && fs.statSync(`${letter}:\\`).isDirectory()) {
+        out.push(letter);
+      }
+    } catch {
+      continue;
+    }
   }
   return out;
 }
@@ -107,11 +154,15 @@ export async function detectInstall(installRoot?: string): Promise<ClientInstall
 
   const seen = new Set<string>();
   for (const root of roots) {
-    const inferred = await inferInstallRoot(root);
-    if (!inferred || seen.has(inferred)) continue;
-    seen.add(inferred);
-    const install = await resolveInstallFromRoot(inferred);
-    if (install) return install;
+    try {
+      const inferred = await inferInstallRoot(root);
+      if (!inferred || seen.has(inferred)) continue;
+      seen.add(inferred);
+      const install = await resolveInstallFromRoot(inferred);
+      if (install) return install;
+    } catch {
+      continue;
+    }
   }
 
   return null;
@@ -139,11 +190,7 @@ async function collectUninstallRoots(roots: string[]): Promise<void> {
   for (const key of REGISTRY_UNINSTALL_KEYS) {
     let subKeys: string[] = [];
     try {
-      const { stdout } = await execFileAsync('reg', ['query', key], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 5000,
-      });
+      const stdout = await execRegQuery(key);
       subKeys = stdout
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -168,19 +215,16 @@ async function readRegValues(
   key: string,
 ): Promise<{ defaultValue?: string; path?: string } | null> {
   try {
-    const { stdout } = await execFileAsync('reg', ['query', key], {
-      encoding: 'utf8',
-      windowsHide: true,
-    });
+    const stdout = await execRegQuery(key);
     let defaultValue: string | undefined;
     let pathValue: string | undefined;
     for (const line of stdout.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (/^\(Default\)/i.test(trimmed) || /^\(默认\)/.test(trimmed)) {
-        defaultValue = trimmed.split(/REG_SZ/i).pop()?.trim();
+        defaultValue = extractRegStringValue(trimmed);
       }
       if (/^Path\s/i.test(trimmed)) {
-        pathValue = trimmed.split(/REG_SZ/i).pop()?.trim();
+        pathValue = extractRegStringValue(trimmed);
       }
     }
     return { defaultValue, path: pathValue };
@@ -193,10 +237,7 @@ async function readUninstallKey(
   subKey: string,
 ): Promise<{ displayName?: string; installLocation?: string; displayIcon?: string } | null> {
   try {
-    const { stdout } = await execFileAsync('reg', ['query', subKey], {
-      encoding: 'utf8',
-      windowsHide: true,
-    });
+    const stdout = await execRegQuery(subKey);
 
     let displayName: string | undefined;
     let installLocation: string | undefined;
@@ -204,14 +245,14 @@ async function readUninstallKey(
 
     for (const line of stdout.split(/\r?\n/)) {
       const trimmed = line.trim();
-      if (trimmed.startsWith('DisplayName')) {
-        displayName = trimmed.split('REG_SZ').pop()?.trim();
+      if (/^DisplayName\s/i.test(trimmed)) {
+        displayName = extractRegStringValue(trimmed);
       }
-      if (trimmed.startsWith('InstallLocation')) {
-        installLocation = trimmed.split('REG_SZ').pop()?.trim();
+      if (/^InstallLocation\s/i.test(trimmed)) {
+        installLocation = extractRegStringValue(trimmed);
       }
-      if (trimmed.startsWith('DisplayIcon')) {
-        displayIcon = trimmed.split('REG_SZ').pop()?.trim();
+      if (/^DisplayIcon\s/i.test(trimmed)) {
+        displayIcon = extractRegStringValue(trimmed);
       }
     }
 
@@ -236,25 +277,31 @@ function looksLikeAccelerator(name?: string): boolean {
 
 async function pushInferredRoot(roots: string[], raw?: string): Promise<void> {
   if (!raw) return;
-  const inferred = await inferInstallRoot(stripIconIndex(raw));
+  const expanded = expandEnvVars(raw);
+  const inferred = await inferInstallRoot(stripIconIndex(expanded));
   if (inferred && !roots.includes(inferred)) {
     roots.push(inferred);
   }
 }
 
 async function inferInstallRoot(start: string): Promise<string | null> {
-  let current = start;
+  let current = expandEnvVars(start).trim();
+  if (!current) return null;
   try {
     if (fs.existsSync(current) && fs.statSync(current).isFile()) {
       current = path.dirname(current);
     }
   } catch {
-    return null;
+    // 忽略当前路径 stat 异常，继续按层级探测
   }
 
   for (let i = 0; i < 8; i += 1) {
-    if (await resolveInstallFromRoot(current)) {
-      return normalizePath(current);
+    try {
+      if (await resolveInstallFromRoot(current)) {
+        return normalizePath(current);
+      }
+    } catch {
+      // 单个目录无权限或异常时跳过继续向上
     }
     const parent = path.dirname(current);
     if (parent === current) break;
@@ -264,18 +311,38 @@ async function inferInstallRoot(start: string): Promise<string | null> {
 }
 
 async function resolveInstallFromRoot(installRoot: string): Promise<ClientInstall | null> {
-  if (!fs.existsSync(installRoot)) return null;
+  let entries: fs.Dirent[];
+  try {
+    if (!fs.existsSync(installRoot) || !fs.statSync(installRoot).isDirectory()) {
+      return null;
+    }
+    entries = fs.readdirSync(installRoot, { withFileTypes: true });
+  } catch {
+    return null;
+  }
 
-  const versionDirs = fs
-    .readdirSync(installRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && SEMVER_DIR.test(entry.name))
+  const versionDirs = entries
+    .filter((entry) => {
+      try {
+        const isDir =
+          entry.isDirectory()
+          || (entry.isSymbolicLink() && fs.statSync(path.join(installRoot, entry.name)).isDirectory());
+        return isDir && SEMVER_DIR.test(entry.name);
+      } catch {
+        return false;
+      }
+    })
     .map((entry) => entry.name)
     .sort(compareSemver)
     .reverse();
 
   for (const version of versionDirs) {
-    const install = await resolveAppDir(installRoot, version);
-    if (install) return install;
+    try {
+      const install = await resolveAppDir(installRoot, version);
+      if (install) return install;
+    } catch {
+      continue;
+    }
   }
 
   return null;
@@ -294,7 +361,16 @@ async function resolveAppDir(
   try {
     innerDirs = fs
       .readdirSync(versionsRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && SEMVER_DIR.test(entry.name))
+      .filter((entry) => {
+        try {
+          const isDir =
+            entry.isDirectory()
+            || (entry.isSymbolicLink() && fs.statSync(path.join(versionsRoot, entry.name)).isDirectory());
+          return isDir && SEMVER_DIR.test(entry.name);
+        } catch {
+          return false;
+        }
+      })
       .map((entry) => entry.name)
       .sort(compareSemver)
       .reverse();
@@ -308,13 +384,13 @@ async function resolveAppDir(
   for (const inner of innerDirs) {
     const candidate = path.join(versionsRoot, inner, 'app');
     const packageJsonPath = path.join(candidate, 'package.json');
-    if (!fs.existsSync(packageJsonPath)) continue;
     let pkg: {
       name?: string;
       version?: string;
       devDependencies?: Record<string, string>;
     };
     try {
+      if (!fs.existsSync(packageJsonPath) || !fs.statSync(packageJsonPath).isFile()) continue;
       pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
     } catch {
       continue;

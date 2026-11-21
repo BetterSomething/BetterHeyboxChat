@@ -16,6 +16,7 @@ export interface PatchState {
   appDir?: string;
   preloadPatched: boolean;
   htmlPatched: boolean;
+  indexPatched: boolean;
   runtimePresent: boolean;
 }
 

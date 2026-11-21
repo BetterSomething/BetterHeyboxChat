@@ -135,15 +135,22 @@ program
       await uninstallPatches(install.appDir);
       console.log('卸载成功。');
     } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
+      printWriteError(error);
       process.exitCode = 1;
     }
   });
 
 function printWriteError(error: unknown): void {
-  if (error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === 'EPERM') {
-    console.error('写入失败：权限不足。请以管理员身份运行终端后重试。');
-    return;
+  if (error instanceof Error && 'code' in error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EBUSY' || code === 'ETXTBSY') {
+      console.error('写入失败：文件正被黑盒语音占用，请先完全退出黑盒语音客户端后重试。');
+      return;
+    }
+    if (code === 'EPERM' || code === 'EACCES') {
+      console.error('写入失败：权限不足。请以管理员身份运行终端后重试。');
+      return;
+    }
   }
   console.error(error instanceof Error ? error.message : String(error));
 }
