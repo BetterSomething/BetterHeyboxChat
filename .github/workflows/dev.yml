@@ -18,6 +18,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - uses: pnpm/action-setup@v4
         with:
@@ -71,11 +72,39 @@ jobs:
       - name: Publish rolling dev pre-release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ARTIFACT: ${{ steps.ver.outputs.artifact }}
+          BHC_VERSION: ${{ steps.ver.outputs.version }}
+          ARTIFACT_NAME: ${{ steps.ver.outputs.artifact }}
+          INSTALLER_PATH: ${{ steps.ver.outputs.artifact }}
         shell: pwsh
         run: |
-          gh release view dev 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release delete dev --cleanup-tag --yes
+          git tag -f dev "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to update local dev tag" }
+          git push origin refs/tags/dev --force
+          if ($LASTEXITCODE -ne 0) { throw "Failed to push dev tag" }
+
+          $prevNativePref = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view dev *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $prevNativePref
+
+          if ($releaseExists) {
+            gh release upload dev "$env:INSTALLER_PATH" update.json --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload dev release assets" }
+
+            gh release edit dev --prerelease --title "BetterHeyboxChat dev ($env:BHC_VERSION)" --notes-file release-notes.md --tag dev
+            if ($LASTEXITCODE -ne 0) { throw "Failed to edit dev release metadata" }
+
+            $assetsJson = gh release view dev --json assets
+            if ($LASTEXITCODE -ne 0) { throw "Failed to query dev release assets" }
+            $releaseInfo = $assetsJson | ConvertFrom-Json
+            foreach ($asset in $releaseInfo.assets) {
+              if ($asset.name -like 'bhchat-installer-*.exe' -and $asset.name -ne $env:ARTIFACT_NAME) {
+                gh release delete-asset dev $asset.name --yes
+                if ($LASTEXITCODE -ne 0) { throw "Failed to delete stale asset: $($asset.name)" }
+              }
+            }
+          } else {
+            gh release create dev "$env:INSTALLER_PATH" update.json --prerelease --title "BetterHeyboxChat dev ($env:BHC_VERSION)" --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create dev release" }
           }
-          gh release create dev --prerelease --title "dev" --notes-file release-notes.md --target $env:GITHUB_SHA $env:ARTIFACT update.json

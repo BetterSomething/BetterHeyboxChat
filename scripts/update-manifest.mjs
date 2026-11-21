@@ -36,7 +36,15 @@ const previous = previousReleaseTag(
   listReleaseTags(root),
   build.channel === 'release' ? currentRef : null,
 );
-const notes = formatUpdateNotes(commitSubjects(root, previous ? `${previous}..HEAD` : ''));
+const autoNotes = formatUpdateNotes(commitSubjects(root, previous ? `${previous}..HEAD` : ''));
+const customNotes = String(process.env.CUSTOM_RELEASE_NOTES || '').replace(/\r\n/g, '\n').trim();
+let notes = autoNotes;
+if (customNotes) {
+  notes = autoNotes ? `${customNotes}\n\n${autoNotes}` : customNotes;
+  if (notes.length > 800) {
+    notes = `${notes.slice(0, 797)}...`;
+  }
+}
 const artifactName = argValue('--artifact') || `bhchat-installer-${build.version}.exe`;
 const artifactPath = path.isAbsolute(artifactName)
   ? artifactName

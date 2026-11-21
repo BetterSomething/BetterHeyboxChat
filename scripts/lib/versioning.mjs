@@ -73,6 +73,12 @@ export function previousReleaseTag(tags, currentTag) {
   }
 
   const current = String(currentTag).trim();
+  if (isSemver(stripV(current))) {
+    const normalizedCurrentTag = `v${stripV(current)}`;
+    const older = semverTags.filter((tag) => compareSemverTag(tag, normalizedCurrentTag) < 0);
+    return older[0] || null;
+  }
+
   const older = semverTags.filter((tag) => tag !== current);
   return older[0] || null;
 }

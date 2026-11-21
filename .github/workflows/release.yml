@@ -26,15 +26,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Resolve release version
         id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         shell: pwsh
         run: |
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            $v = '${{ inputs.version }}'
+            $v = "$env:INPUT_VERSION".Trim()
           } else {
-            $v = $env:GITHUB_REF_NAME
+            $v = "$env:GITHUB_REF_NAME".Trim()
             if ($v.StartsWith('v')) { $v = $v.Substring(1) }
           }
           if ($v -notmatch '^\d+\.\d+\.\d+$') {
@@ -90,6 +93,7 @@ jobs:
       - name: Write update manifest
         env:
           ARTIFACT: ${{ steps.buildinfo.outputs.artifact }}
+          CUSTOM_RELEASE_NOTES: ${{ inputs.custom_notes }}
         shell: pwsh
         run: node scripts/update-manifest.mjs --artifact $env:ARTIFACT --out update.json
 
@@ -100,10 +104,18 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         shell: pwsh
         run: |
-          gh release view "v$env:VERSION" 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $prevNativePref = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view "v$env:VERSION" *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $prevNativePref
+
+          if ($releaseExists) {
+            gh release upload "v$env:VERSION" "$env:ARTIFACT" update.json --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets" }
             gh release edit "v$env:VERSION" --notes-file release-notes.md
-            gh release upload "v$env:VERSION" $env:ARTIFACT update.json --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to edit release notes" }
           } else {
-            gh release create "v$env:VERSION" --title $env:VERSION --notes-file release-notes.md --target $env:GITHUB_SHA $env:ARTIFACT update.json
+            gh release create "v$env:VERSION" --title $env:VERSION --notes-file release-notes.md --target "$env:GITHUB_SHA" "$env:ARTIFACT" update.json
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create release" }
           }
