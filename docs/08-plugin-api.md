@@ -20,12 +20,12 @@
 
 ### `BHChat.update`
 
-框架本体检查更新。设置里可选跟踪「开发版」或「正式版」（默认跟随本机 `BHChat.channel`）。正式版比 Latest semver，开发版比 `dev` 短 SHA。清单和安装包走插件市场加速源 + GitHub `releases/download`，不代打 `api.github.com`。
+框架本体检查更新。设置里可选跟踪「开发版」或「正式版」（默认跟随本机 `BHChat.channel`）。正式版比 Latest semver，开发版比 `dev` 短 SHA。清单校验优先直连 GitHub 官方 Release API / 清单获取可信哈希，仅在直连失败时回退插件市场加速源；安装包经加速源下载后强制校验 64 位 SHA-256。
 
 | 方法 | 说明 |
 | --- | --- |
 | `check({ manual }?)` | 拉清单并比较。启动自动检查失败不弹。`action` 为 `dialog` / `auto` / `none` |
-| `apply(remote)` | 分段多线程下载安装包（支持 Range 时默认 4 路）、校验 sha256、拉起 `bhchat-installer.exe --reinstall --yes`。进度走 `self-update-progress` |
+| `apply(remote)` | 经加速源分段多线程下载安装包（支持 Range 时默认 4 路）、强制校验 64 位 SHA-256 后拉起 `bhchat-installer.exe --reinstall --yes`。进度走 `self-update-progress` |
 | `ignore(remote)` | 记下通道+版本，同版本不再弹、不自动装 |
 | `getSettings()` / `setMode(mode)` / `setChannel(channel)` | `mode` 为 `notify`（默认）/ `quiet` / `auto`；`channel` 为 `dev` / `release` |
 | `lastResult()` | 最近一次检查结果 |
@@ -169,7 +169,7 @@ handler 抛错会被捕获并打日志，不中断其他监听者。
 
 内置清单来自 `plugins.json`（目前只有市场），用户插件来自 `{dataRoot}/plugins/` 扫描。即使用户禁用，loader 仍会 `_registerPlugin` 以便设置页列出。
 
-### `listPlugins()` / `getPlugin(id)`
+### `listPlugins()` / `getPlugin(id)` / `refreshUserPlugins()`
 
 ```javascript
 {
@@ -180,7 +180,7 @@ handler 抛错会被捕获并打日志，不中断其他监听者。
 }
 ```
 
-`desc` 为不超过 100 字的纯文本简介。`source === 'user'` 表示安装在用户数据目录。`enabled !== loaded` 表示需要重启。
+`desc` 为不超过 100 字的纯文本简介。`source === 'user'` 表示安装在用户数据目录。`enabled !== loaded` 表示需要重启。`refreshUserPlugins()` 用于在安装或卸载用户插件后重新扫描 `{dataRoot}/plugins/` 并刷新运行时插件记录（脚本仍需重启后加载）。
 
 ### `isPluginEnabled(id): boolean`
 

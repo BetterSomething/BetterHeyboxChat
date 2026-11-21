@@ -57,10 +57,10 @@ flowchart TB
 | 文件 | 职责 |
 | --- | --- |
 | `webpack-hook.js` | hook `webpackChunkheybox_chat.push`；注入设置侧栏；已安装插件列表按 `panel.id === plugin.id` 挂「设置」，钻取渲染对应 panel；官方 `force_update` 弹窗补回「取消」 |
-| `runtime.js` | 稳定 `window.BHChat`（Vue/Vuex、事件、存储、启停、重启） |
+| `runtime.js` | 稳定 `window.BHChat`（Vue/Vuex、事件、存储、启停、自更新 `update`、补丁完整性 `patch`、性能面 `perf`、插件管理 `plugins` / `refreshUserPlugins`、重启） |
 | `loader.js` | 读 `bhchat.plugins.enabled`，跳过禁用插件，再 `_ready()` |
 | `lib/storage.js` | `electronAPI` 优先，回退 `localStorage` |
-| `lib/session-restore.js` | 持续快照；installer / `BHChat.restart()` 打标记后，启动时走官方 `$jump` 恢复页面和语音 |
+| `lib/session-restore.js` | 持续快照并挂 `BHChat.session`；installer 安装 / 重装 / 自更新或 `BHChat.restart()` 打标记后，启动时走官方 `$jump` 恢复页面和语音 |
 | `lib/onboard.js` | 新手教程 |
 | `lib/perf-policy.js` | 读 `{dataRoot}/perf-tune.json`；启动前加磁盘缓存上限；`EmptyWorkingSet` 只对主进程和渲染进程 |
 | `main-bridge.js` | F12 / Ctrl+Shift+I；禁止 Proxy 替换 `BrowserWindow` |
@@ -104,17 +104,27 @@ runtime/plugins/
 
 ```javascript
 window.BHChat = {
-  version, channel, commit, clientVersion,
-  onReady, getVue, getStore, mapState, watch,
+  version, channel, commit, clientVersion, indicator,
+  onReady, onClientUpdate, patch,
+  getVue, getStore, mapState, watch,
   on, off, emit,
   injectCSS, injectStyleUrl,
   registerPanel, listPanels,
-  registerPlugin, getPlugin, listPlugins, isPluginEnabled, setPluginEnabled,
+  registerPlugin, getPlugin, listPlugins, isPluginEnabled, setPluginEnabled, refreshUserPlugins,
+  update, plugins, session, perf,
   restart, storage, storage.ns(pluginId),
   electron, overlay, steam, laughter, devtools, openSettings, openPanel, onboard,
   guest, cookies,
 }
 ```
+
+| 命名空间 / 方法 | 概览 |
+| --- | --- |
+| `onClientUpdate` / `patch` | 监听或主动触发（`patch.getStatus()` / `patch.ensure()`）热更新后的 html / preload / index.js 补丁完整性检查与自动补回 |
+| `update` | 本体自更新（`check` / `apply` / `ignore` / `getSettings` / `setMode` / `setChannel` / `lastResult`）：优先直连 GitHub 官方 Release API / 清单取可信哈希，经加速源分段下载后强制校验 64 位 SHA-256 |
+| `plugins` / `refreshUserPlugins` | 用户插件装载与在线货架拉取（`inspect*` / `install*` / `uninstall` / `fetchRegistry`），`refreshUserPlugins` 重新扫描 `{dataRoot}/plugins/` 同步已安装列表 |
+| `session` | 会话快照与恢复控制（`capture` / `markRestart` / `restore`），支撑安装、重装、自更新及 `BHChat.restart()` 后的房间与语音频道恢复 |
+| `perf` | 通用性能原语（`getStatus` / `setConfig` / `getWindowState` / `lightReclaim` / `trimWorkingSet` / `getMemory`），供性能策略插件调用 |
 
 插件**不要**直接使用 `__bhchat_require__` 或模块 ID。
 
