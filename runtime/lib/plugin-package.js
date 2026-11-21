@@ -7,6 +7,9 @@
 var MAX_DESC_LENGTH = 100;
 var MAX_NAME_LENGTH = 80;
 var MAX_AUTHOR_LENGTH = 80;
+var MAX_DIR_FILES = 256;
+var MAX_DIR_FILE_BYTES = 20 * 1024 * 1024;
+var MAX_DIR_TOTAL_BYTES = 40 * 1024 * 1024;
 var ID_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 function sanitizePlainText(value, maxLen) {
@@ -151,30 +154,68 @@ function inspectFileMap(map) {
   if (!hasEntry) {
     return { ok: false, error: '缺少入口文件 ' + parsed.manifest.entry };
   }
+  var fileCount = 0;
+  var totalBytes = 0;
+  var keys = Object.keys(map);
+  for (var i = 0; i < keys.length; i++) {
+    var item = map[keys[i]];
+    fileCount += 1;
+    totalBytes += item ? item.length || Buffer.byteLength(String(item)) : 0;
+  }
   return {
     ok: true,
     root: root,
     prefix: prefix,
     manifest: parsed.manifest,
+    fileCount: fileCount,
+    totalBytes: totalBytes,
     files: map,
   };
 }
 
-function walkDirectory(dir, fsApi, base, out) {
+function walkDirectory(dir, fsApi, base, out, state) {
+  state = state || { fileCount: 0, totalBytes: 0 };
+  var pathMod = require('path');
+  var statFn =
+    typeof fsApi.lstatSync === 'function'
+      ? function (p) {
+          return fsApi.lstatSync(p);
+        }
+      : function (p) {
+          return fsApi.statSync(p);
+        };
   var entries = fsApi.readdirSync(dir);
   for (var i = 0; i < entries.length; i++) {
     var name = entries[i];
     if (name === '.' || name === '..' || name === 'node_modules' || name === '.git') continue;
-    var full = require('path').join(dir, name);
-    var rel = require('path').relative(base, full).replace(/\\/g, '/');
-    var stat = fsApi.statSync(full);
+    var full = pathMod.join(dir, name);
+    var rel = pathMod.relative(base, full).replace(/\\/g, '/');
+    var stat = statFn(full);
+    if (stat && typeof stat.isSymbolicLink === 'function' && stat.isSymbolicLink()) {
+      continue;
+    }
     if (stat.isDirectory()) {
-      walkDirectory(full, fsApi, base, out);
+      walkDirectory(full, fsApi, base, out, state);
     } else if (stat.isFile()) {
       if (!isSafeRelPath(rel)) {
         throw new Error('非法路径: ' + rel);
       }
-      out[rel] = fsApi.readFileSync(full);
+      state.fileCount += 1;
+      if (state.fileCount > MAX_DIR_FILES) {
+        throw new Error('插件目录文件数超过 256 个上限');
+      }
+      if (typeof stat.size === 'number' && stat.size > MAX_DIR_FILE_BYTES) {
+        throw new Error('单文件大小超过 20MB 上限: ' + rel);
+      }
+      var buf = fsApi.readFileSync(full);
+      if (buf.length > MAX_DIR_FILE_BYTES) {
+        throw new Error('单文件大小超过 20MB 上限: ' + rel);
+      }
+      state.totalBytes += buf.length;
+      if (state.totalBytes > MAX_DIR_TOTAL_BYTES) {
+        throw new Error('插件目录总大小超过 40MB 上限');
+      }
+      out[rel] = buf;
     }
   }
 }
@@ -182,21 +223,27 @@ function walkDirectory(dir, fsApi, base, out) {
 function inspectDirectory(dir, fsApi) {
   try {
     var map = {};
-    walkDirectory(dir, fsApi, dir, map);
+    walkDirectory(dir, fsApi, dir, map, { fileCount: 0, totalBytes: 0 });
     return inspectFileMap(map);
   } catch (err) {
     return { ok: false, error: (err && err.message) || String(err) };
   }
 }
 
-function compareClientVersion(current, minRequired) {
-  if (!minRequired) return true;
-  var cur = String(current || '').split('.').map(function (n) {
+function normalizeVersionSegments(version) {
+  var cleaned = String(version || '')
+    .trim()
+    .replace(/^[vV]/, '')
+    .split(/[-+]/)[0];
+  return cleaned.split('.').map(function (n) {
     return parseInt(n, 10) || 0;
   });
-  var min = String(minRequired).split('.').map(function (n) {
-    return parseInt(n, 10) || 0;
-  });
+}
+
+function compareClientVersion(clientVersion, minClientVersion) {
+  if (!minClientVersion) return true;
+  var cur = normalizeVersionSegments(clientVersion);
+  var min = normalizeVersionSegments(minClientVersion);
   var len = Math.max(cur.length, min.length);
   for (var i = 0; i < len; i++) {
     var a = cur[i] || 0;
@@ -209,6 +256,9 @@ function compareClientVersion(current, minRequired) {
 
 module.exports = {
   MAX_DESC_LENGTH: MAX_DESC_LENGTH,
+  MAX_DIR_FILES: MAX_DIR_FILES,
+  MAX_DIR_FILE_BYTES: MAX_DIR_FILE_BYTES,
+  MAX_DIR_TOTAL_BYTES: MAX_DIR_TOTAL_BYTES,
   sanitizePlainText: sanitizePlainText,
   sanitizeHttpUrl: sanitizeHttpUrl,
   parseManifest: parseManifest,

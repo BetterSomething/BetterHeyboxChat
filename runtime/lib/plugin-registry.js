@@ -19,6 +19,8 @@ var MAX_TOTAL_BYTES = 40 * 1024 * 1024;
 var MAX_FILE_BYTES = 20 * 1024 * 1024;
 var FILE_CONCURRENCY = 4;
 
+var sharedHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 6 });
+
 function joinUrl(base, rel) {
   return String(base || '').replace(/\/+$/, '/') + String(rel || '').replace(/^\/+/, '');
 }
@@ -35,12 +37,17 @@ function normalizeMirrorPrefix(mirror) {
   return url;
 }
 
-function resolveBase(mirror) {
+function resolveCandidateBases(mirror) {
   var raw = String(mirror || '').trim();
-  if (!raw) return DEFAULT_BASE;
+  if (!raw) return [DEFAULT_BASE];
   var prefix = normalizeMirrorPrefix(raw);
-  if (!prefix) return '';
-  return prefix + GITHUB_WEB_BASE;
+  if (!prefix) return [];
+  return [prefix + DEFAULT_BASE, prefix + GITHUB_WEB_BASE];
+}
+
+function resolveBase(mirror) {
+  var candidates = resolveCandidateBases(mirror);
+  return candidates.length ? candidates[0] : '';
 }
 
 function collectRemoteRelPaths(manifest) {
@@ -140,45 +147,103 @@ function mapLimit(items, limit, worker) {
 function defaultFetch(url, redirects) {
   redirects = redirects || 0;
   return new Promise(function (resolve, reject) {
+    var settled = false;
+    function doneResolve(val) {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    }
+    function doneReject(err) {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    }
+
     var href = pkg.sanitizeHttpUrl(url);
     if (!href) {
-      reject(new Error('非法下载地址'));
+      doneReject(new Error('非法下载地址'));
       return;
     }
-    var lib = href.indexOf('https:') === 0 ? https : http;
-    var req = lib.get(href, { timeout: 20000 }, function (res) {
+    var parsedUrl;
+    try {
+      parsedUrl = new URL(href);
+    } catch (err) {
+      doneReject(new Error('非法下载地址'));
+      return;
+    }
+
+    var isHttps = parsedUrl.protocol === 'https:';
+    var lib = isHttps ? https : http;
+    var reqOpts = { timeout: 20000 };
+    if (isHttps) reqOpts.agent = sharedHttpsAgent;
+
+    var req = lib.get(href, reqOpts, function (res) {
       var loc = res.headers && res.headers.location;
-      if (res.statusCode >= 300 && res.statusCode < 400 && loc && redirects < 5) {
+      if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
         res.resume();
-        resolve(defaultFetch(loc, redirects + 1));
+        if (redirects >= 5) {
+          doneReject(new Error('重定向次数过多'));
+          return;
+        }
+        var nextUrl;
+        try {
+          nextUrl = new URL(loc, href);
+        } catch (err) {
+          doneReject(new Error('非法重定向地址'));
+          return;
+        }
+        if (isHttps && nextUrl.protocol === 'http:') {
+          doneReject(new Error('禁止 HTTPS 重定向降级为 HTTP'));
+          return;
+        }
+        if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
+          doneReject(new Error('非法重定向协议'));
+          return;
+        }
+        settled = true;
+        resolve(defaultFetch(nextUrl.toString(), redirects + 1));
         return;
       }
       if (res.statusCode !== 200) {
         res.resume();
-        reject(new Error('下载失败 HTTP ' + res.statusCode));
+        doneReject(new Error('下载失败 HTTP ' + res.statusCode));
         return;
       }
       var chunks = [];
       var total = 0;
       res.on('data', function (chunk) {
+        if (settled) return;
         total += chunk.length;
         if (total > MAX_FILE_BYTES) {
           req.destroy();
-          reject(new Error('文件过大'));
+          doneReject(new Error('文件过大'));
           return;
         }
         chunks.push(chunk);
       });
+      res.on('error', function (err) {
+        doneReject(err);
+      });
       res.on('end', function () {
-        resolve(Buffer.concat(chunks));
+        if (settled) return;
+        doneResolve(Buffer.concat(chunks));
       });
     });
-    req.on('error', reject);
+    req.on('error', function (err) {
+      doneReject(err);
+    });
     req.on('timeout', function () {
       req.destroy();
-      reject(new Error('下载超时'));
+      doneReject(new Error('下载超时'));
     });
   });
+}
+
+function looksLikeHtmlDocument(buf) {
+  var head = (Buffer.isBuffer(buf) ? buf.slice(0, 256).toString('utf8') : String(buf || '').slice(0, 256))
+    .replace(/^\uFEFF/, '')
+    .trimLeft();
+  return /^<!DOCTYPE\b/i.test(head) || /^<html\b/i.test(head);
 }
 
 function isPathInside(root, candidate) {
@@ -238,6 +303,10 @@ function inspectLocal(opts) {
     return Promise.resolve({ ok: false, error: '无法下载插件: 本地缺少 manifest.json' });
   }
   try {
+    var lst = fs.lstatSync(manifestPath);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return Promise.resolve({ ok: false, error: '无法下载插件: 非法 manifest.json' });
+    }
     var manifestBuf = fs.readFileSync(manifestPath);
     var parsed = pkg.parseManifest(manifestBuf.toString('utf8'));
     if (!parsed.ok) return Promise.resolve(parsed);
@@ -262,6 +331,13 @@ function inspectLocal(opts) {
       if (!fs.existsSync(filePath)) {
         return Promise.resolve({ ok: false, error: '无法下载插件: 缺少 ' + rel });
       }
+      var stat = fs.lstatSync(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        return Promise.resolve({ ok: false, error: '无法下载插件: 拒绝读取符号链接或非常规文件 ' + rel });
+      }
+      if (stat.size > MAX_FILE_BYTES) {
+        return Promise.resolve({ ok: false, error: '单文件大小超过上限: ' + rel });
+      }
       var buf = fs.readFileSync(filePath);
       total += buf.length;
       if (total > MAX_TOTAL_BYTES) {
@@ -281,15 +357,53 @@ function inspectLocal(opts) {
   }
 }
 
+function fetchBufferFromBase(base, rel, fetchFn) {
+  return Promise.resolve(fetchFn(joinUrl(base, rel))).then(function (buf) {
+    var isHtmlFile = /\.html?$/i.test(String(rel || ''));
+    if (!isHtmlFile && looksLikeHtmlDocument(buf)) {
+      throw new Error('加速源返回了 HTML 页面而非原始文件');
+    }
+    return buf;
+  });
+}
+
+function fetchBufferWithFallback(candidates, rel, fetchFn) {
+  if (!candidates || !candidates.length) {
+    return Promise.reject(new Error('加速源 URL 不合法'));
+  }
+  var lastErr = null;
+  function attempt(idx) {
+    if (idx >= candidates.length) {
+      return Promise.reject(lastErr || new Error('下载失败'));
+    }
+    return fetchBufferFromBase(candidates[idx], rel, fetchFn).then(
+      function (buf) {
+        return { buf: buf, base: candidates[idx] };
+      },
+      function (err) {
+        lastErr = err;
+        return attempt(idx + 1);
+      },
+    );
+  }
+  return attempt(0);
+}
+
 function fetchBuffer(opts, rel) {
-  var base = resolveBase(opts && opts.mirror);
-  if (!base) return Promise.reject(new Error('加速源 URL 不合法'));
-  var fetch = (opts && opts.fetch) || defaultFetch;
-  return Promise.resolve(fetch(joinUrl(base, rel)));
+  var candidates = resolveCandidateBases(opts && opts.mirror);
+  if (!candidates.length) return Promise.reject(new Error('加速源 URL 不合法'));
+  var fetchFn = (opts && opts.fetch) || defaultFetch;
+  return fetchBufferWithFallback(candidates, rel, fetchFn).then(function (res) {
+    return res.buf;
+  });
 }
 
 function wantsLocal(opts) {
-  return !!(opts && (opts.localDebug || String(opts.localRoot || '').trim()));
+  return !!(
+    opts &&
+    opts.localDebug !== false &&
+    (opts.localDebug === true || String(opts.localRoot || '').trim())
+  );
 }
 
 function fetchRegistry(opts) {
@@ -315,8 +429,19 @@ function inspectRemote(opts) {
   if (!pkg.ID_RE.test(id)) {
     return Promise.resolve({ ok: false, error: '非法插件 id' });
   }
-  return fetchBuffer(opts, id + '/manifest.json')
-    .then(function (manifestBuf) {
+  var candidates = resolveCandidateBases(opts.mirror);
+  if (!candidates.length) {
+    return Promise.resolve({ ok: false, error: '无法下载插件: 加速源 URL 不合法' });
+  }
+  var fetchFn = opts.fetch || defaultFetch;
+  return fetchBufferWithFallback(candidates, id + '/manifest.json', fetchFn)
+    .then(function (hit) {
+      var manifestBuf = hit.buf;
+      var preferredCandidates = [hit.base].concat(
+        candidates.filter(function (c) {
+          return c !== hit.base;
+        }),
+      );
       var parsed = pkg.parseManifest(
         Buffer.isBuffer(manifestBuf) ? manifestBuf.toString('utf8') : String(manifestBuf),
       );
@@ -335,9 +460,11 @@ function inspectRemote(opts) {
         return rel !== 'manifest.json';
       });
       return mapLimit(pending, FILE_CONCURRENCY, function (rel) {
-        return fetchBuffer(opts, id + '/' + rel).then(function (buf) {
-          return { rel: rel, buf: buf };
-        });
+        return fetchBufferWithFallback(preferredCandidates, id + '/' + rel, fetchFn).then(
+          function (fileHit) {
+            return { rel: rel, buf: fileHit.buf };
+          },
+        );
       }).then(function (files) {
         var map = { 'manifest.json': manifestBuf };
         var total = manifestBuf.length;
@@ -367,6 +494,7 @@ module.exports = {
   DEFAULT_BASE: DEFAULT_BASE,
   GITHUB_WEB_BASE: GITHUB_WEB_BASE,
   resolveBase: resolveBase,
+  resolveCandidateBases: resolveCandidateBases,
   joinUrl: joinUrl,
   parseRegistry: parseRegistry,
   collectRemoteRelPaths: collectRemoteRelPaths,

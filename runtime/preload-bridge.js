@@ -12,6 +12,44 @@
 
   var DEVTOOLS_FLAG = path.join(__dirname, 'devtools.disabled');
   var STORAGE_KEY = 'bhchat.devtools.enabled';
+  var PREVIEW_CACHE_MAX = 32;
+  var previewCache = new Map();
+
+  function stashPreview(res) {
+    if (!res || !res.ok || !res.files) return res;
+    var token =
+      'pv_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+    if (previewCache.size >= PREVIEW_CACHE_MAX) {
+      var oldest = previewCache.keys().next();
+      if (oldest && !oldest.done) {
+        previewCache.delete(oldest.value);
+      }
+    }
+    previewCache.set(token, res);
+    var out = {};
+    Object.keys(res).forEach(function (k) {
+      if (k === 'files' || k === 'prefix') return;
+      out[k] = res[k];
+    });
+    var fileKeys = Object.keys(res.files || {});
+    var totalBytes = typeof res.totalBytes === 'number' ? res.totalBytes : 0;
+    if (typeof res.totalBytes !== 'number') {
+      for (var i = 0; i < fileKeys.length; i++) {
+        var b = res.files[fileKeys[i]];
+        totalBytes += b ? b.length || Buffer.byteLength(String(b)) : 0;
+      }
+    }
+    out.ok = true;
+    out.manifest = res.manifest;
+    out.fileCount = typeof res.fileCount === 'number' ? res.fileCount : fileKeys.length;
+    out.totalBytes = totalBytes;
+    out.source = res.source;
+    out.root = res.root != null ? res.root : '';
+    out.previewToken = token;
+    delete out.files;
+    delete out.prefix;
+    return out;
+  }
 
   function persistEnabled(enabled) {
     var json = JSON.stringify(!!enabled);
@@ -25,8 +63,12 @@
     if (global.electronAPI && global.electronAPI.getData) {
       return global.electronAPI.getData(STORAGE_KEY).then(function (raw) {
         if (raw == null || raw === '') return null;
-        var value = typeof raw === 'string' ? JSON.parse(raw) : raw;
-        return !!value;
+        try {
+          var value = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          return !!value;
+        } catch (err) {
+          return null;
+        }
       });
     }
     return Promise.resolve(null);
@@ -41,16 +83,37 @@
   }
 
   function setNativeDevToolsEnabled(enabled) {
+    var writeErr = null;
     try {
       writeDevToolsFlag(enabled);
     } catch (err) {
+      writeErr = err;
       console.warn('[BetterHeyboxChat] set DevTools flag failed:', err);
     }
-    return persistEnabled(enabled).then(function () {
-      return {
-        enabled: enabled,
+    if (writeErr) {
+      var actualEnabled = true;
+      try {
+        actualEnabled = !fs.existsSync(DEVTOOLS_FLAG);
+      } catch (statErr) {}
+      var errMsg = (writeErr && writeErr.message) || String(writeErr);
+      return Promise.resolve({
+        enabled: actualEnabled,
         restarted: false,
-        message: enabled
+        error: errMsg,
+        message: '设置原生 DevTools 状态失败：' + errMsg,
+      });
+    }
+    return persistEnabled(enabled).then(function () {
+      var actual = true;
+      try {
+        actual = !fs.existsSync(DEVTOOLS_FLAG);
+      } catch (statErr) {
+        actual = !!enabled;
+      }
+      return {
+        enabled: actual,
+        restarted: false,
+        message: actual
           ? '已启用。按 F12 或 Ctrl+Shift+I 打开原生 DevTools。'
           : '已关闭原生 DevTools 快捷键。重启后完全生效。',
       };
@@ -117,13 +180,13 @@
         return pluginStore.listUserPlugins();
       },
       inspectZipPath: function (p) {
-        return pluginStore.inspectZipPath(p);
+        return stashPreview(pluginStore.inspectZipPath(p));
       },
       inspectZipBuffer: function (buf) {
-        return pluginStore.inspectZipBuffer(Buffer.from(buf));
+        return stashPreview(pluginStore.inspectZipBuffer(Buffer.from(buf)));
       },
       inspectFolderPath: function (p) {
-        return pluginStore.inspectFolderPath(p);
+        return stashPreview(pluginStore.inspectFolderPath(p));
       },
       getPathForFile: function (file) {
         if (file && file.path) return file.path;
@@ -159,12 +222,29 @@
         return pluginStore.resolveLocalRoot(p);
       },
       inspectRemote: function (opts) {
-        return pluginStore.inspectRemote(opts || {});
+        return Promise.resolve(pluginStore.inspectRemote(opts || {})).then(stashPreview);
       },
       installRemote: function (opts) {
-        return pluginStore.installRemote(opts || {});
+        var nextOpts = opts || {};
+        if (
+          nextOpts.preview &&
+          nextOpts.preview.previewToken &&
+          previewCache.has(nextOpts.preview.previewToken)
+        ) {
+          var cached = previewCache.get(nextOpts.preview.previewToken);
+          var copied = {};
+          Object.keys(nextOpts).forEach(function (k) {
+            copied[k] = nextOpts[k];
+          });
+          copied.preview = cached;
+          return pluginStore.installRemote(copied);
+        }
+        return pluginStore.installRemote(nextOpts);
       },
       installPreview: function (preview) {
+        if (preview && preview.previewToken && previewCache.has(preview.previewToken)) {
+          return pluginStore.installPreview(previewCache.get(preview.previewToken));
+        }
         return pluginStore.installPreview(preview);
       },
       readUserFile: function (id, rel) {

@@ -7,7 +7,9 @@
 var zlib = require('zlib');
 
 var MAX_ZIP_BYTES = 20 * 1024 * 1024;
-var MAX_UNCOMPRESSED = 40 * 1024 * 1024;
+var MAX_ENTRY_BYTES = 20 * 1024 * 1024;
+var MAX_TOTAL_BYTES = 40 * 1024 * 1024;
+var MAX_UNCOMPRESSED = MAX_TOTAL_BYTES;
 var MAX_FILES = 256;
 
 function u16(buf, off) {
@@ -45,17 +47,20 @@ function unzip(input) {
   var totalUncomp = 0;
   var cursor = centralOff;
   for (var n = 0; n < count; n++) {
-    if (u32(buf, cursor) !== 0x02014b50) {
+    if (cursor + 46 > buf.length || u32(buf, cursor) !== 0x02014b50) {
       return { ok: false, error: 'zip 中央目录损坏' };
     }
     var flags = u16(buf, cursor + 8);
-    var method = u16(buf, cursor + 10);
+    var compMethod = u16(buf, cursor + 10);
     var compSize = u32(buf, cursor + 20);
     var uncompSize = u32(buf, cursor + 24);
     var nameLen = u16(buf, cursor + 28);
     var extraLen = u16(buf, cursor + 30);
     var commentLen = u16(buf, cursor + 32);
     var localOff = u32(buf, cursor + 42);
+    if (cursor + 46 + nameLen + extraLen + commentLen > buf.length) {
+      return { ok: false, error: 'zip 中央目录损坏' };
+    }
     var name = buf.slice(cursor + 46, cursor + 46 + nameLen).toString('utf8');
     cursor += 46 + nameLen + extraLen + commentLen;
 
@@ -65,34 +70,43 @@ function unzip(input) {
       return { ok: false, error: '不支持 zip64' };
     }
     if (name.slice(-1) === '/') continue;
+    if (uncompSize > MAX_ENTRY_BYTES) {
+      return { ok: false, error: '单文件超过 20MB 上限: ' + name };
+    }
 
-    if (u32(buf, localOff) !== 0x04034b50) {
+    if (localOff + 30 > buf.length || u32(buf, localOff) !== 0x04034b50) {
       return { ok: false, error: 'zip 本地头损坏: ' + name };
     }
     var localNameLen = u16(buf, localOff + 26);
     var localExtraLen = u16(buf, localOff + 28);
     var dataOff = localOff + 30 + localNameLen + localExtraLen;
+    if (dataOff + compSize > buf.length) {
+      return { ok: false, error: 'zip 数据偏移越界: ' + name };
+    }
     var data = buf.slice(dataOff, dataOff + compSize);
-    var out;
+    var raw;
     try {
-      if (method === 0) {
-        out = Buffer.from(data);
-      } else if (method === 8) {
-        out = zlib.inflateRawSync(data);
+      if (compMethod === 0) {
+        raw = Buffer.from(data);
+      } else if (compMethod === 8) {
+        raw = zlib.inflateRawSync(data, { maxOutputLength: MAX_ENTRY_BYTES });
       } else {
-        return { ok: false, error: '不支持的压缩方式: ' + method };
+        return { ok: false, error: '不支持的压缩方式: ' + compMethod };
       }
     } catch (err) {
       return { ok: false, error: '解压失败: ' + name };
     }
-    if (uncompSize && out.length !== uncompSize) {
+    if (raw.length !== uncompSize) {
       return { ok: false, error: '解压大小不匹配: ' + name };
     }
-    totalUncomp += out.length;
-    if (totalUncomp > MAX_UNCOMPRESSED) {
+    if (raw.length > MAX_ENTRY_BYTES) {
+      return { ok: false, error: '单文件超过 20MB 上限: ' + name };
+    }
+    totalUncomp += raw.length;
+    if (totalUncomp > MAX_TOTAL_BYTES) {
       return { ok: false, error: '解压后超过 40MB 上限' };
     }
-    files[name.replace(/\\/g, '/')] = out;
+    files[name.replace(/\\/g, '/')] = raw;
   }
   return { ok: true, files: files };
 }
@@ -100,6 +114,8 @@ function unzip(input) {
 module.exports = {
   unzip: unzip,
   MAX_ZIP_BYTES: MAX_ZIP_BYTES,
+  MAX_ENTRY_BYTES: MAX_ENTRY_BYTES,
+  MAX_TOTAL_BYTES: MAX_TOTAL_BYTES,
   MAX_UNCOMPRESSED: MAX_UNCOMPRESSED,
   MAX_FILES: MAX_FILES,
 };

@@ -40,6 +40,24 @@ function pluginsRoot() {
   return path.join(getDataRoot(), 'plugins');
 }
 
+function resolveSafePluginDir(id) {
+  if (typeof id !== 'string' || !pkg.ID_RE.test(id)) return null;
+  var root = path.resolve(pluginsRoot());
+  var dest = path.resolve(root, id);
+  var rel = path.relative(root, dest);
+  if (
+    !rel ||
+    rel.indexOf('..') === 0 ||
+    path.isAbsolute(rel) ||
+    rel.indexOf(path.sep) !== -1 ||
+    rel.indexOf('/') !== -1 ||
+    rel.indexOf('\\') !== -1
+  ) {
+    return null;
+  }
+  return dest;
+}
+
 function readBundledIds() {
   try {
     var list = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'plugins.json'), 'utf8'));
@@ -57,7 +75,8 @@ function listUserPlugins() {
   if (!fs.existsSync(root)) return result;
   var names = fs.readdirSync(root);
   for (var i = 0; i < names.length; i++) {
-    var dir = path.join(root, names[i]);
+    var dir = resolveSafePluginDir(names[i]);
+    if (!dir) continue;
     var manifestPath = path.join(dir, 'manifest.json');
     if (!fs.existsSync(manifestPath)) continue;
     try {
@@ -75,17 +94,36 @@ function listUserPlugins() {
 }
 
 function previewFromInspect(inspected, source) {
-  if (!inspected.ok) return inspected;
+  if (!inspected || !inspected.ok) return inspected || { ok: false, error: '安装数据无效' };
+  var reparsed = pkg.parseManifest(inspected.manifest);
+  if (!reparsed.ok) return reparsed;
   var bundled = readBundledIds();
-  if (bundled.indexOf(inspected.manifest.id) !== -1) {
-    return { ok: false, error: '不能覆盖内置插件: ' + inspected.manifest.id };
+  if (bundled.indexOf(reparsed.manifest.id) !== -1) {
+    return { ok: false, error: '不能覆盖内置插件: ' + reparsed.manifest.id };
   }
-  var dest = path.join(pluginsRoot(), inspected.manifest.id);
+  var dest = resolveSafePluginDir(reparsed.manifest.id);
+  if (!dest) {
+    return { ok: false, error: '非法插件目录' };
+  }
+  var files = inspected.files || {};
+  var keys = Object.keys(files);
+  var totalBytes = typeof inspected.totalBytes === 'number' ? inspected.totalBytes : 0;
+  if (typeof inspected.totalBytes !== 'number') {
+    for (var i = 0; i < keys.length; i++) {
+      var buf = files[keys[i]];
+      totalBytes += buf ? buf.length || Buffer.byteLength(String(buf)) : 0;
+    }
+  }
   return {
     ok: true,
     source: source,
     upgrade: fs.existsSync(path.join(dest, 'manifest.json')),
-    manifest: inspected.manifest,
+    manifest: reparsed.manifest,
+    fileCount: typeof inspected.fileCount === 'number' ? inspected.fileCount : keys.length,
+    totalBytes: totalBytes,
+    root: inspected.root || '',
+    prefix: inspected.prefix || '',
+    files: files,
   };
 }
 
@@ -124,32 +162,77 @@ function inspectFolderPath(folderPath) {
 }
 
 function writeInspected(inspected) {
-  if (!inspected.ok) return inspected;
-  var bundled = readBundledIds();
-  if (bundled.indexOf(inspected.manifest.id) !== -1) {
-    return { ok: false, error: '不能覆盖内置插件: ' + inspected.manifest.id };
+  if (!inspected || !inspected.ok) {
+    return (inspected && !inspected.ok && inspected) || { ok: false, error: '安装数据不完整' };
   }
-  var dest = path.join(pluginsRoot(), inspected.manifest.id);
-  var tmp = dest + '.tmp-install';
+  var reparsed = pkg.parseManifest(inspected && inspected.manifest);
+  if (!reparsed.ok) return reparsed;
+  var id = reparsed.manifest.id;
+  var bundled = readBundledIds();
+  if (bundled.indexOf(id) !== -1) {
+    return { ok: false, error: '不能覆盖内置插件: ' + id };
+  }
+  var dest = resolveSafePluginDir(id);
+  if (!dest) {
+    return { ok: false, error: '非法插件目录' };
+  }
+  var tmp =
+    dest +
+    '.tmp-' +
+    process.pid +
+    '-' +
+    Date.now() +
+    '-' +
+    Math.random().toString(36).slice(2, 8);
+  var tmpResolved = path.resolve(tmp);
   try {
-    if (fs.existsSync(tmp)) fs.rmSync(tmp, { recursive: true, force: true });
-    fs.mkdirSync(tmp, { recursive: true });
-    var prefix = inspected.prefix || '';
+    if (fs.existsSync(tmpResolved)) fs.rmSync(tmpResolved, { recursive: true, force: true });
+    fs.mkdirSync(tmpResolved, { recursive: true });
+    var prefix = typeof inspected.prefix === 'string' ? inspected.prefix : '';
     var files = inspected.files || {};
+    var writtenCount = 0;
     Object.keys(files).forEach(function (name) {
-      var rel = pkg.normalizeRelPath(name.slice(prefix.length));
+      var rel = pkg.normalizeRelPath(String(name).slice(prefix.length));
       if (!rel || !pkg.isSafeRelPath(rel)) return;
-      var target = path.join(tmp, rel);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, files[name]);
+      var targetResolved = path.resolve(tmpResolved, rel);
+      var innerRel = path.relative(tmpResolved, targetResolved);
+      if (!innerRel || innerRel.indexOf('..') === 0 || path.isAbsolute(innerRel)) {
+        throw new Error('非法插件文件路径: ' + rel);
+      }
+      fs.mkdirSync(path.dirname(targetResolved), { recursive: true });
+      fs.writeFileSync(targetResolved, files[name]);
+      writtenCount += 1;
     });
-    fs.mkdirSync(pluginsRoot(), { recursive: true });
-    if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true });
-    fs.renameSync(tmp, dest);
-    return { ok: true, id: inspected.manifest.id, dest: dest };
+    if (writtenCount === 0) {
+      throw new Error('插件包内没有可写入的文件');
+    }
+    fs.mkdirSync(path.resolve(pluginsRoot()), { recursive: true });
+    var backup = tmpResolved + '.previous';
+    var replacing = fs.existsSync(dest);
+    if (replacing) fs.renameSync(dest, backup);
+    try {
+      fs.renameSync(tmpResolved, dest);
+    } catch (swapErr) {
+      if (replacing) {
+        try {
+          fs.renameSync(backup, dest);
+        } catch (restoreErr) {
+          throw new Error(swapErr.message + '；旧版保存在 ' + backup + '，恢复失败: ' + restoreErr.message);
+        }
+      }
+      throw swapErr;
+    }
+    if (replacing) {
+      try {
+        fs.rmSync(backup, { recursive: true, force: true });
+      } catch (cleanupErr) {
+        console.warn('[BetterHeyboxChat] 无法清理旧插件备份:', backup, cleanupErr);
+      }
+    }
+    return { ok: true, id: id, dest: dest };
   } catch (err) {
     try {
-      if (fs.existsSync(tmp)) fs.rmSync(tmp, { recursive: true, force: true });
+      if (fs.existsSync(tmpResolved)) fs.rmSync(tmpResolved, { recursive: true, force: true });
     } catch (cleanup) {
       /* ignore */
     }
@@ -174,21 +257,7 @@ function installZipPath(zipPath) {
 function installFolderPath(folderPath) {
   var inspected = inspectFolderPath(folderPath);
   if (!inspected.ok) return inspected;
-  var dir = folderPath;
-  try {
-    if (fs.statSync(folderPath).isFile()) dir = path.dirname(folderPath);
-  } catch (err) {
-    return { ok: false, error: '路径不存在' };
-  }
-  for (var i = 0; i < 6; i++) {
-    if (fs.existsSync(path.join(dir, 'manifest.json'))) {
-      return writeInspected(pkg.inspectDirectory(dir, fs));
-    }
-    var parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return { ok: false, error: '未找到 manifest.json' };
+  return writeInspected(inspected);
 }
 
 function uninstall(id) {
@@ -197,21 +266,25 @@ function uninstall(id) {
   if (readBundledIds().indexOf(parsed.manifest.id) !== -1) {
     return { ok: false, error: '不能卸载内置插件' };
   }
-  var dest = path.join(pluginsRoot(), parsed.manifest.id);
+  var dest = resolveSafePluginDir(parsed.manifest.id);
+  if (!dest) return { ok: false, error: '非法插件 id' };
   if (!fs.existsSync(dest)) return { ok: false, error: '未安装该用户插件' };
   fs.rmSync(dest, { recursive: true, force: true });
+  if (parsed.manifest.id === 'block-update') {
+    try {
+      var patchGuard = require('./patch-guard.js');
+      patchGuard.writeBlockFlags(path.resolve(__dirname, '..'), { client: false, hotfix: false });
+    } catch (err) {
+      /* ignore */
+    }
+  }
   return { ok: true, id: parsed.manifest.id };
 }
 
 function inspectRemote(opts) {
   return registry.inspectRemote(opts).then(function (inspected) {
     if (!inspected.ok) return inspected;
-    var preview = previewFromInspect(inspected, 'remote');
-    if (!preview.ok) return preview;
-    preview.files = inspected.files;
-    preview.prefix = inspected.prefix;
-    preview.root = inspected.root;
-    return preview;
+    return previewFromInspect(inspected, inspected.source || 'remote');
   });
 }
 
@@ -230,16 +303,27 @@ function installPreview(preview) {
 }
 
 function readUserFile(id, rel) {
-  if (!pkg.isSafeRelPath(rel)) return null;
-  var dest = path.join(pluginsRoot(), id, rel);
-  if (!dest.startsWith(path.join(pluginsRoot(), id))) return null;
-  if (!fs.existsSync(dest)) return null;
-  return fs.readFileSync(dest);
+  var pluginDir = resolveSafePluginDir(id);
+  if (!pluginDir) return null;
+  var normRel = pkg.normalizeRelPath(rel);
+  if (!pkg.isSafeRelPath(normRel)) return null;
+  var target = path.resolve(pluginDir, normRel);
+  var relCheck = path.relative(pluginDir, target);
+  if (!relCheck || relCheck.indexOf('..') === 0 || path.isAbsolute(relCheck)) return null;
+  try {
+    if (!fs.existsSync(target)) return null;
+    var stat = fs.lstatSync(target);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    return fs.readFileSync(target);
+  } catch (err) {
+    return null;
+  }
 }
 
 module.exports = {
   getDataRoot: getDataRoot,
   pluginsRoot: pluginsRoot,
+  resolveSafePluginDir: resolveSafePluginDir,
   listUserPlugins: listUserPlugins,
   inspectZipBuffer: inspectZipBuffer,
   inspectZipPath: inspectZipPath,

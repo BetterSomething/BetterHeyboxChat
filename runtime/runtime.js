@@ -14,26 +14,34 @@
   var ENABLED_STORAGE_KEY = 'bhchat.plugins.enabled';
 
   var readyCallbacks = [];
+  var readyFired = false;
   var clientUpdateCallbacks = [];
   var lastClientUpdate = null;
   var plugins = {};
+  var unloadedChanges = {};
   var panels = [];
   var eventBus = {};
   var enabledOverrides = {};
 
-  function injectCSS(css) {
+  function injectCSS(css, pluginId) {
     var style = document.createElement('style');
     style.setAttribute('data-bhchat', 'injected');
+    if (pluginId) {
+      style.setAttribute('data-bhchat-plugin', String(pluginId));
+    }
     style.textContent = css;
     document.head.appendChild(style);
     return style;
   }
 
-  function injectStyleUrl(url) {
+  function injectStyleUrl(url, pluginId) {
     var link = document.createElement('link');
     link.rel = 'stylesheet';
     link.href = url;
     link.setAttribute('data-bhchat', 'injected');
+    if (pluginId) {
+      link.setAttribute('data-bhchat-plugin', String(pluginId));
+    }
     document.head.appendChild(link);
     return link;
   }
@@ -77,25 +85,62 @@
     if (typeof getter !== 'function' || typeof callback !== 'function') {
       return function noop() {};
     }
+    function safeGetter(state, getters) {
+      try {
+        return getter(state, getters);
+      } catch (err) {
+        return undefined;
+      }
+    }
+    function safeCallback(next, prev) {
+      try {
+        callback(next, prev);
+      } catch (err) {
+        console.error('[BetterHeyboxChat] watch error:', err);
+      }
+    }
     var store = getStore();
     if (store && typeof store.watch === 'function') {
-      return store.watch(getter, callback);
+      return store.watch(safeGetter, safeCallback);
     }
-    var last = getter();
+    var last = safeGetter();
+    var stopStoreWatch = null;
+    var disposed = false;
     var timer = setInterval(function () {
-      var next = getter();
+      if (disposed) {
+        if (timer !== null) {
+          clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      var nowStore = getStore();
+      var next = safeGetter(nowStore && nowStore.state, nowStore && nowStore.getters);
       if (next !== last) {
         var prev = last;
         last = next;
+        safeCallback(next, prev);
+      }
+      if (!disposed && nowStore && typeof nowStore.watch === 'function') {
+        clearInterval(timer);
+        timer = null;
         try {
-          callback(next, prev);
+          stopStoreWatch = nowStore.watch(safeGetter, safeCallback);
         } catch (err) {
-          console.error('[BetterHeyboxChat] watch error:', err);
+          console.error('[BetterHeyboxChat] store.watch attach failed:', err);
         }
       }
     }, 500);
     return function unwatch() {
-      clearInterval(timer);
+      disposed = true;
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (typeof stopStoreWatch === 'function') {
+        stopStoreWatch();
+        stopStoreWatch = null;
+      }
     };
   }
 
@@ -107,32 +152,56 @@
     var prefix = 'bhchat.plugin.' + pluginId + '.';
     return {
       get: function (key) {
-        var storage = getBackingStorage();
-        return storage ? storage.get(prefix + key) : Promise.resolve(null);
+        try {
+          var storage = getBackingStorage();
+          return storage ? Promise.resolve(storage.get(prefix + key)) : Promise.resolve(null);
+        } catch (err) {
+          return Promise.reject(err);
+        }
       },
       set: function (key, value) {
-        var storage = getBackingStorage();
-        return storage ? storage.set(prefix + key, value) : Promise.resolve();
+        try {
+          var storage = getBackingStorage();
+          return storage ? Promise.resolve(storage.set(prefix + key, value)) : Promise.resolve();
+        } catch (err) {
+          return Promise.reject(err);
+        }
       },
       del: function (key) {
-        var storage = getBackingStorage();
-        return storage ? storage.del(prefix + key) : Promise.resolve();
+        try {
+          var storage = getBackingStorage();
+          return storage ? Promise.resolve(storage.del(prefix + key)) : Promise.resolve();
+        } catch (err) {
+          return Promise.reject(err);
+        }
       },
     };
   }
 
   var storageApi = {
     get: function (key) {
-      var storage = getBackingStorage();
-      return storage ? storage.get(key) : Promise.resolve(null);
+      try {
+        var storage = getBackingStorage();
+        return storage ? Promise.resolve(storage.get(key)) : Promise.resolve(null);
+      } catch (err) {
+        return Promise.reject(err);
+      }
     },
     set: function (key, value) {
-      var storage = getBackingStorage();
-      return storage ? storage.set(key, value) : Promise.resolve();
+      try {
+        var storage = getBackingStorage();
+        return storage ? Promise.resolve(storage.set(key, value)) : Promise.resolve();
+      } catch (err) {
+        return Promise.reject(err);
+      }
     },
     del: function (key) {
-      var storage = getBackingStorage();
-      return storage ? storage.del(key) : Promise.resolve();
+      try {
+        var storage = getBackingStorage();
+        return storage ? Promise.resolve(storage.del(key)) : Promise.resolve();
+      } catch (err) {
+        return Promise.reject(err);
+      }
     },
     ns: createNamespacedStorage,
   };
@@ -151,15 +220,18 @@
     var prev = plugins[manifest.id] || {};
     plugins[manifest.id] = {
       id: manifest.id,
-      name: manifest.name || manifest.id,
-      version: manifest.version || '0.0.0',
-      author: manifest.author || prev.author || '',
-      repository: manifest.repository || prev.repository || '',
-      desc: manifest.desc || prev.desc || '',
+      name: manifest.name || prev.name || manifest.id,
+      version: manifest.version || prev.version || '0.0.0',
+      author: manifest.author != null ? manifest.author : prev.author || '',
+      repository: manifest.repository != null ? manifest.repository : prev.repository || '',
+      desc: manifest.desc != null ? manifest.desc : prev.desc || '',
       source: manifest.source || prev.source || 'bundled',
-      entry: manifest.entry || 'index.js',
-      minClientVersion: manifest.minClientVersion,
-      enabledDefault: manifest.enabled !== false,
+      entry: manifest.entry || prev.entry || 'index.js',
+      style: manifest.style != null ? manifest.style : prev.style || '',
+      minClientVersion:
+        manifest.minClientVersion !== undefined ? manifest.minClientVersion : prev.minClientVersion,
+      enabledDefault:
+        manifest.enabled !== undefined ? manifest.enabled !== false : prev.enabledDefault !== false,
       loaded: loaded != null ? !!loaded : !!prev.loaded,
     };
   }
@@ -183,6 +255,32 @@
     });
   }
 
+  function hasPendingRestart() {
+    if (Object.keys(unloadedChanges).length > 0) return true;
+    var ids = Object.keys(plugins);
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i];
+      if (isPluginEnabled(id) !== !!plugins[id].loaded) return true;
+    }
+    return false;
+  }
+
+  function isPluginInstalled(id) {
+    if (plugins[id]) return true;
+    if (!readyFired && Object.keys(plugins).length === 0 && !unloadedChanges[id]) {
+      var api = window.bhchatPreload && window.bhchatPreload.plugins;
+      if (api && typeof api.listUserPlugins === 'function') {
+        try {
+          var diskList = api.listUserPlugins() || [];
+          for (var i = 0; i < diskList.length; i++) {
+            if (diskList[i] && diskList[i].id === id) return true;
+          }
+        } catch (err) {}
+      }
+    }
+    return false;
+  }
+
   function persistEnabledMap() {
     return storageApi.set(ENABLED_STORAGE_KEY, enabledOverrides);
   }
@@ -197,17 +295,104 @@
   }
 
   function syncBlockFlagsIfDisabled() {
-    if (isPluginEnabled('block-update')) return;
-    if (window.bhchatPreload && window.bhchatPreload.updateBlock) {
-      window.bhchatPreload.updateBlock.set({ client: false, hotfix: false });
+    var installed = isPluginInstalled('block-update');
+    if (installed && isPluginEnabled('block-update')) return;
+    if (
+      window.bhchatPreload &&
+      window.bhchatPreload.updateBlock &&
+      typeof window.bhchatPreload.updateBlock.set === 'function'
+    ) {
+      try {
+        Promise.resolve(
+          window.bhchatPreload.updateBlock.set({ client: false, hotfix: false }),
+        ).catch(function () {});
+      } catch (err) {}
     }
   }
 
   function syncPerfFlagsIfDisabled() {
-    if (isPluginEnabled('perf-tune')) return;
-    if (window.bhchatPreload && window.bhchatPreload.perf && window.bhchatPreload.perf.setConfig) {
-      return window.bhchatPreload.perf.setConfig({ enabled: false });
+    var installed = isPluginInstalled('perf-tune');
+    if (installed && isPluginEnabled('perf-tune')) return;
+    if (
+      window.bhchatPreload &&
+      window.bhchatPreload.perf &&
+      typeof window.bhchatPreload.perf.setConfig === 'function'
+    ) {
+      try {
+        return Promise.resolve(
+          window.bhchatPreload.perf.setConfig({ enabled: false }),
+        ).catch(function () {});
+      } catch (err) {}
     }
+  }
+
+  function unregisterPlugin(id) {
+    if (!id || !plugins[id] || plugins[id].source === 'bundled') return false;
+    var wasLoaded = !!plugins[id].loaded;
+    delete plugins[id];
+    if (wasLoaded) {
+      unloadedChanges[id] = true;
+    }
+    if (id === 'block-update') {
+      syncBlockFlagsIfDisabled();
+    }
+    if (id === 'perf-tune') {
+      syncPerfFlagsIfDisabled();
+    }
+    if (window.BHChat && window.BHChat.emit) {
+      window.BHChat.emit('plugin-enabled-changed', {
+        id: id,
+        enabled: false,
+        uninstalled: true,
+      });
+    }
+    return true;
+  }
+
+  function refreshUserPlugins() {
+    var api = window.bhchatPreload && window.bhchatPreload.plugins;
+    if (!api || typeof api.listUserPlugins !== 'function') {
+      return listPlugins();
+    }
+    var diskList;
+    try {
+      diskList = api.listUserPlugins() || [];
+    } catch (err) {
+      console.warn('[BetterHeyboxChat] refreshUserPlugins failed:', err);
+      return listPlugins();
+    }
+    if (!Array.isArray(diskList)) {
+      return listPlugins();
+    }
+    var diskMap = {};
+    for (var i = 0; i < diskList.length; i++) {
+      var d = diskList[i];
+      if (d && d.id) diskMap[d.id] = d;
+    }
+    Object.keys(plugins).forEach(function (id) {
+      if (plugins[id] && plugins[id].source === 'user' && !diskMap[id]) {
+        unregisterPlugin(id);
+      }
+    });
+    for (var j = 0; j < diskList.length; j++) {
+      var item = diskList[j];
+      if (!item || !item.id) continue;
+      var existing = plugins[item.id];
+      if (existing && existing.source === 'bundled') continue;
+      var copy = Object.assign({}, item, { source: 'user' });
+      if (existing) {
+        if (existing.loaded && item.version && existing.version && item.version !== existing.version) {
+          unloadedChanges[item.id] = true;
+        }
+        registerPluginRecord(copy, existing.loaded);
+      } else {
+        registerPluginRecord(copy, false);
+      }
+    }
+    if (window.BHChat && window.BHChat.emit) {
+      window.BHChat.emit('plugin-enabled-changed', { refreshed: true });
+    }
+    return listPlugins();
   }
 
   function notifyClientUpdate(info) {
@@ -290,6 +475,7 @@
 
   var UPDATE_STORAGE_KEY = 'bhchat.update';
   var lastSelfUpdate = null;
+  var inflightApplyPromise = null;
 
   function defaultUpdateChannel() {
     return window.BHChat && window.BHChat.channel === 'release' ? 'release' : 'dev';
@@ -331,14 +517,22 @@
     try {
       var rtc = window.$rtc;
       if (rtc && rtc.clientData && rtc.clientData.channel_id) return true;
-    } catch (err) {}
-    try {
       var store = getStore();
       if (store && store.state && Number(store.state.rtc_connection) === 1) return true;
-    } catch (err) {}
-    try {
-      if (document.querySelector('.bhchat-ss-track')) return true;
-    } catch (err) {}
+      if (
+        store &&
+        store.getters &&
+        store.getters.cur_channel_data &&
+        store.getters.cur_channel_data.channel_id
+      ) {
+        return true;
+      }
+      if (typeof document !== 'undefined' && document.querySelector && document.querySelector('.bhchat-ss-track')) {
+        return true;
+      }
+    } catch (err) {
+      return true;
+    }
     return false;
   }
 
@@ -430,7 +624,7 @@
         result.action = decideUpdateAction(result, manual);
         lastSelfUpdate = result;
         if (window.BHChat && window.BHChat.emit) window.BHChat.emit('self-update', result);
-        if (result.action === 'auto') {
+        if (result.action === 'auto' && !inflightApplyPromise) {
           applySelfUpdate(remote).catch(function (err) {
             result.action = 'dialog';
             result.error = (err && err.message) || String(err);
@@ -444,41 +638,56 @@
   }
 
   function applySelfUpdate(remote) {
+    if (inflightApplyPromise) {
+      return inflightApplyPromise;
+    }
     var api = updateApi();
     if (!api || !remote) {
       return Promise.reject(new Error('更新模块未就绪'));
     }
-    return loadUpdateMirror().then(function (mirror) {
-      function emitProgress(progress) {
-        if (window.BHChat && window.BHChat.emit && progress) {
-          window.BHChat.emit('self-update-progress', progress);
+    inflightApplyPromise = loadUpdateMirror()
+      .then(function (mirror) {
+        function emitProgress(progress) {
+          if (window.BHChat && window.BHChat.emit && progress) {
+            window.BHChat.emit('self-update-progress', progress);
+          }
         }
-      }
-      var timer = setInterval(function () {
-        if (api.lastProgress) emitProgress(api.lastProgress());
-      }, 150);
-      return Promise.resolve(
-        api.downloadInstaller({
-          manifest: remote,
-          mirror: mirror,
-        }),
-      )
-        .then(function (exePath) {
-          api.cleanupOldInstallers(remote.artifact);
-          api.launchInstaller(exePath, api.resolveInstallRoot());
-          return { ok: true, launched: true };
-        })
-        .then(
-          function (result) {
-            clearInterval(timer);
-            return result;
-          },
-          function (err) {
-            clearInterval(timer);
-            throw err;
-          },
-        );
-    });
+        var timer = setInterval(function () {
+          if (api.lastProgress) emitProgress(api.lastProgress());
+        }, 150);
+        return Promise.resolve(
+          api.downloadInstaller({
+            manifest: remote,
+            mirror: mirror,
+          }),
+        )
+          .then(function (exePath) {
+            api.cleanupOldInstallers(remote.artifact);
+            api.launchInstaller(exePath, api.resolveInstallRoot());
+            return { ok: true, launched: true };
+          })
+          .then(
+            function (result) {
+              clearInterval(timer);
+              return result;
+            },
+            function (err) {
+              clearInterval(timer);
+              throw err;
+            },
+          );
+      })
+      .then(
+        function (result) {
+          inflightApplyPromise = null;
+          return result;
+        },
+        function (err) {
+          inflightApplyPromise = null;
+          throw err;
+        },
+      );
+    return inflightApplyPromise;
   }
 
   function ignoreSelfUpdate(remote) {
@@ -502,7 +711,18 @@
     clientVersion: window.asar_version || 'unknown',
 
     onReady: function (cb) {
-      if (typeof cb === 'function') readyCallbacks.push(cb);
+      if (typeof cb !== 'function') return;
+      if (readyFired) {
+        Promise.resolve().then(function () {
+          try {
+            cb();
+          } catch (err) {
+            console.error('[BetterHeyboxChat] onReady error:', err);
+          }
+        });
+        return;
+      }
+      readyCallbacks.push(cb);
     },
 
     onClientUpdate: function (cb) {
@@ -551,7 +771,7 @@
 
     emit: function (event) {
       var args = Array.prototype.slice.call(arguments, 1);
-      (eventBus[event] || []).forEach(function (handler) {
+      (eventBus[event] || []).slice().forEach(function (handler) {
         try {
           handler.apply(null, args);
         } catch (err) {
@@ -579,6 +799,8 @@
     },
 
     listPlugins: listPlugins,
+    refreshUserPlugins: refreshUserPlugins,
+    hasPendingRestart: hasPendingRestart,
     isPluginEnabled: isPluginEnabled,
     setPluginEnabled: setPluginEnabled,
     restart: restart,
@@ -592,6 +814,9 @@
       },
       ignore: function (remote) {
         return ignoreSelfUpdate(remote);
+      },
+      isApplying: function () {
+        return !!inflightApplyPromise;
       },
       getSettings: function () {
         return loadUpdateSettings();
@@ -622,6 +847,15 @@
         return window.bhchatPreload && window.bhchatPreload.plugins
           ? window.bhchatPreload.plugins.dataRoot()
           : '';
+      },
+      listUserPlugins: function () {
+        var api = window.bhchatPreload && window.bhchatPreload.plugins;
+        if (!api || typeof api.listUserPlugins !== 'function') return [];
+        try {
+          return api.listUserPlugins() || [];
+        } catch (err) {
+          return [];
+        }
       },
       inspectZipPath: function (p) {
         return callPluginStore('inspectZipPath', p);
@@ -778,6 +1012,8 @@
       registerPluginRecord(manifest, loaded);
     },
 
+    _unregisterPlugin: unregisterPlugin,
+
     _loadEnabledMap: loadEnabledMap,
 
     _notifyClientUpdate: notifyClientUpdate,
@@ -806,17 +1042,20 @@
     _ready: function () {
       syncBlockFlagsIfDisabled();
       syncPerfFlagsIfDisabled();
+      if (readyFired) return;
+      readyFired = true;
       if (window.bhchatPreload && window.bhchatPreload.patch) {
         notifyClientUpdate(window.bhchatPreload.patch.getStatus());
       }
-      readyCallbacks.forEach(function (cb) {
+      var cbs = readyCallbacks.slice();
+      readyCallbacks = [];
+      cbs.forEach(function (cb) {
         try {
           cb();
         } catch (err) {
           console.error('[BetterHeyboxChat] onReady error:', err);
         }
       });
-      readyCallbacks = [];
       window.BHChat.emit('ready');
       if (window.__bhchat_bootstrap_patch__) {
         window.__bhchat_bootstrap_patch__();
