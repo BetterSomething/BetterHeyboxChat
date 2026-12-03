@@ -113,8 +113,11 @@ handler 抛错会被捕获并打日志，不中断其他监听者。
 | `client-update` | patch 状态对象 | 启动检查或手动 `patch.ensure` 之后 |
 | `panel-registered` | `panelId` | `registerPanel` 成功 |
 | `plugin-enabled-changed` | `{ id, enabled }` | `setPluginEnabled` 写入后（脚本仍按旧状态运行） |
-| `open-panel` | `panelId` | `openPanel` 或引导钻取插件设置 |
+| `open-panel` | `panelId` | `openPanel` 或引导切换插件设置（`'marketplace'` 切到市场页签，空串回已安装列表） |
+| `marketplace-catalog` | `{ catalog, settings }` | 插件市场拉取或保存源设置后同步货架列表 |
 | `onboard-select-catalog` | `string[]` | 引导要求市场勾选推荐插件 |
+| `onboard-set-batch-mode` | `boolean` | 引导开启或关闭市场批量多选模式 |
+| `onboard-run-install` | `string[]` | 引导模式下在市场点批量安装时触发 |
 | `onboard-active` / `onboard-inactive` | 无 | 新手引导开始 / 结束 |
 
 ## UI
@@ -131,12 +134,12 @@ handler 抛错会被捕获并打日志，不中断其他监听者。
 
 ### `registerPanel({ id, title, component }): boolean`
 
-把插件设置页挂到设置 → BetterHeyboxChat → 已安装插件。列表里只有 `id` **等于插件 id** 的项会显示「设置」按钮；点开后钻取到该 `component`，点「返回」回到列表。
+把插件设置页挂到设置 → BetterHeyboxChat → 已安装插件。列表里只有 `id` **等于插件 id** 的项会显示「设置 ›」按钮；点开后进入带面包屑与快速切换栏的子设置页，点「← 返回插件列表」回到列表。
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
-| `id` | 是 | 必须与插件 `id` 相同，否则列表不出现「设置」。重复注册会覆盖 |
-| `title` | 否 | 显示名，缺省为 `id`（钻取页仍由 `component` 自己画标题） |
+| `id` | 是 | 必须与插件 `id` 相同，否则列表不出现「设置 ›」。重复注册会覆盖 |
+| `title` | 否 | 显示名，缺省为 `id`（子设置页顶部外框会自动展示面包屑标题，组件内无需重复画返回按钮） |
 | `component` | 是 | Vue 2 选项对象，**必须**有 `render(h)` |
 
 失败（缺字段或没有 `render`）返回 `false` 并 `console.warn`。未加载的插件不会执行 `registerPanel`，因此也没有设置按钮。

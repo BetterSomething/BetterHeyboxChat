@@ -1,5 +1,5 @@
 /**
- * 首次用户分步引导：一张教练卡带路，不代圈官方 DOM。
+ * 首次用户 6 步聚光灯新手引导。
  */
 (function () {
   'use strict';
@@ -91,13 +91,6 @@
     },
   ];
 
-  var WELCOME_LINES = [
-    '欢迎使用 BetterHeyboxChat! (下称 BHC)',
-    'BHC 只是一个框架，实际功能由各个开发者编写插件实现',
-    '接下来进行一个简单的新手指导~',
-    '随时可以点跳过按钮跳过哦',
-  ];
-
   var state = {
     active: false,
     replay: false,
@@ -107,6 +100,7 @@
     installError: '',
     installStatus: '',
     installedIds: [],
+    lastInstallIds: [],
     percent: 0,
   };
 
@@ -114,6 +108,29 @@
   var autoStartChecking = false;
   var hasStartedOnce = false;
   var installSeq = 0;
+
+  var tourDom = null;
+  var lastRenderedStep = '';
+  var lastScrolledStep = '';
+  var trackingAttached = false;
+  var mutationObserver = null;
+  var rafId = 0;
+
+  function requestFrame(fn) {
+    if (typeof window.requestAnimationFrame === 'function') {
+      return window.requestAnimationFrame(fn);
+    }
+    return setTimeout(fn, 16);
+  }
+
+  function cancelFrame(id) {
+    if (!id) return;
+    if (typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(id);
+    } else {
+      clearTimeout(id);
+    }
+  }
 
   function storage() {
     return window.BHChat && window.BHChat.storage;
@@ -141,7 +158,7 @@
   function userPlugins() {
     var list = (window.BHChat && window.BHChat.listPlugins && window.BHChat.listPlugins()) || [];
     return list.filter(function (item) {
-      return item.source === 'user';
+      return item && item.source === 'user';
     });
   }
 
@@ -182,6 +199,14 @@
   function isRestoring() {
     var session = window.BHChat && window.BHChat.session;
     return !!(session && typeof session.isRestoring === 'function' && session.isRestoring());
+  }
+
+  function hasPendingRestart() {
+    return !!(
+      window.BHChat &&
+      typeof window.BHChat.hasPendingRestart === 'function' &&
+      window.BHChat.hasPendingRestart()
+    );
   }
 
   function waitFor(pred, timeout) {
@@ -243,10 +268,17 @@
     });
   }
 
-  function emitSelect() {
-    if (window.BHChat && window.BHChat.emit) {
-      window.BHChat.emit('onboard-select-catalog', recommendIds());
-    }
+  function getUninstalledRecommendedIds() {
+    var installed = installedIdMap();
+    return recommendIds().filter(function (id) {
+      return !installed[id];
+    });
+  }
+
+  function emitMarketBatchSetup() {
+    if (!window.BHChat || !window.BHChat.emit) return;
+    window.BHChat.emit('onboard-set-batch-mode', true);
+    window.BHChat.emit('onboard-select-catalog', recommendIds());
   }
 
   function openSettingsHome() {
@@ -260,27 +292,38 @@
     }, 4000);
   }
 
-  function openMarket() {
-    return openSettingsHome().then(function (ok) {
-      if (state.aborted || !state.active) return false;
+  function switchToMarketTab() {
+    var tabEl = document.querySelector('[data-tour="tab-market"]');
+    if (tabEl && typeof tabEl.click === 'function') {
+      tabEl.click();
+      return;
+    }
+    if (window.BHChat) {
       if (window.BHChat.emit) window.BHChat.emit('open-panel', 'marketplace');
       if (typeof window.BHChat.openPanel === 'function') {
         window.BHChat.openPanel('marketplace');
       }
-      emitSelect();
-      return ok;
-    });
+    }
+  }
+
+  function switchToInstalledTab() {
+    if (!window.BHChat) return;
+    if (window.BHChat.emit) window.BHChat.emit('onboard-set-batch-mode', false);
+    if (typeof window.BHChat.openPanel === 'function') {
+      window.BHChat.openPanel('');
+    }
+    if (window.BHChat.emit) window.BHChat.emit('open-panel', '');
   }
 
   function setStep(step) {
     state.step = step;
     render();
-    if (step === 'market' || step === 'install') emitSelect();
   }
 
   function setInactive(status) {
     state.active = false;
     state.installing = false;
+    detachTracking();
     render();
     if (status) saveRecord(status);
     if (window.BHChat && window.BHChat.emit) window.BHChat.emit('onboard-inactive');
@@ -313,8 +356,12 @@
     state.installError = '';
     state.installStatus = '';
     state.installedIds = [];
+    state.lastInstallIds = [];
     state.percent = 0;
+    lastRenderedStep = '';
+    lastScrolledStep = '';
     if (window.BHChat && window.BHChat.emit) window.BHChat.emit('onboard-active');
+    attachTracking();
     render();
   }
 
@@ -323,59 +370,149 @@
   }
 
   function beginGuide() {
-    setStep('settings');
-    openSettingsHome();
+    setStep('sidebar');
+    openSettingsHome().then(function () {
+      scheduleReposition();
+    });
   }
 
-  function goNext() {
-    if (state.step === 'welcome') {
-      beginGuide();
+  function enterPickPlugins() {
+    if (!state.active || state.aborted) return;
+    if (state.step === 'pick-plugins') return;
+    emitMarketBatchSetup();
+    setStep('pick-plugins');
+  }
+
+  function enterClickInstall() {
+    if (!state.active || state.aborted) return;
+    var domIds = readSelectedFromMarketDom();
+    if (!domIds.length && getUninstalledRecommendedIds().length === 0) {
+      state.installError = '';
+      state.installStatus = '推荐插件已经装好了';
+      switchToInstalledTab();
+      setStep('installed-card');
       return;
     }
-    if (state.step === 'settings') {
-      setStep('market');
-      openMarket();
-      return;
-    }
-    if (state.step === 'market') {
-      setStep('usage');
-      return;
-    }
-    if (state.step === 'usage') {
-      setStep('install');
-      openMarket();
+    state.installError = '';
+    state.installStatus = '';
+    setStep('click-install');
+  }
+
+  function enterInstalledCard() {
+    if (!state.active || state.aborted) return;
+    switchToInstalledTab();
+    setStep('installed-card');
+  }
+
+  function assistGotoMarket() {
+    if (!state.active || state.aborted || state.step !== 'goto-market') return;
+    switchToMarketTab();
+    if (state.step === 'goto-market') {
+      enterPickPlugins();
     }
   }
 
-  function installRecommended() {
-    if (state.installing) return;
+  function dedupeIds(list) {
+    var seen = {};
+    var out = [];
+    (list || []).forEach(function (item) {
+      var id = String(item || '').trim();
+      if (!id || seen[id]) return;
+      seen[id] = true;
+      out.push(id);
+    });
+    return out;
+  }
+
+  function extractCardId(node) {
+    if (!node || typeof node.getAttribute !== 'function') return '';
+    return (
+      node.getAttribute('data-id') ||
+      node.getAttribute('data-plugin-id') ||
+      node.value ||
+      ''
+    );
+  }
+
+  function readSelectedFromMarketDom() {
+    var listEl = document.querySelector('[data-tour="market-list"]');
+    if (!listEl || typeof listEl.querySelectorAll !== 'function') return [];
+    var ids = [];
+    var selectedCards = listEl.querySelectorAll('.is-selected');
+    for (var i = 0; i < selectedCards.length; i++) {
+      var cardId = extractCardId(selectedCards[i]);
+      if (cardId) ids.push(cardId);
+    }
+    if (!ids.length) {
+      var checked = listEl.querySelectorAll('input[type="checkbox"]:checked');
+      for (var j = 0; j < checked.length; j++) {
+        var cur = checked[j];
+        var foundId = extractCardId(cur);
+        while (!foundId && cur && cur !== listEl) {
+          cur = cur.parentNode;
+          foundId = extractCardId(cur);
+        }
+        if (foundId) ids.push(foundId);
+      }
+    }
+    return dedupeIds(ids);
+  }
+
+  function assistClickInstall() {
+    if (!state.active || state.aborted || state.step !== 'click-install' || state.installing) return;
+    var domIds = readSelectedFromMarketDom();
+    if (domIds.length) {
+      runBatchInstall(domIds, false);
+    } else {
+      runBatchInstall(recommendIds(), true);
+    }
+  }
+
+  function retryInstall() {
+    if (!state.active || state.aborted || state.installing) return;
+    var ids = state.lastInstallIds && state.lastInstallIds.length ? state.lastInstallIds : recommendIds();
+    runBatchInstall(ids, !state.lastInstallIds || !state.lastInstallIds.length);
+  }
+
+  function runBatchInstall(rawIds, filterInstalled) {
+    if (state.installing || !state.active || state.aborted) return;
+    var installed = installedIdMap();
+    var ids = dedupeIds(rawIds);
+    if (filterInstalled || !ids.length) {
+      var sourceIds = ids.length ? ids : recommendIds();
+      ids = sourceIds.filter(function (id) {
+        return !installed[id];
+      });
+    }
+    if (!ids.length) {
+      state.installing = false;
+      state.installError = '';
+      state.installStatus = '推荐插件已经装好了';
+      enterInstalledCard();
+      return;
+    }
+
     var api = window.BHChat && window.BHChat.plugins;
     if (!api || typeof api.installRemote !== 'function') {
+      state.lastInstallIds = ids.slice();
       state.installError = '在线安装接口不可用，请用 Debug 安装器重装';
+      state.installStatus = '';
       render();
       return;
     }
+
     var currentSeq = ++installSeq;
     state.aborted = false;
     state.installing = true;
+    state.lastInstallIds = ids.slice();
     state.installError = '';
-    state.installStatus = '正在准备…';
+    state.installStatus = '正在准备安装…';
     state.percent = 0;
     render();
+
     loadMarketSettings()
       .then(function (settings) {
         if (state.aborted || currentSeq !== installSeq || !state.active) return null;
-        var installed = installedIdMap();
-        var ids = recommendIds().filter(function (id) {
-          return !installed[id];
-        });
-        if (!ids.length) {
-          state.installing = false;
-          state.installStatus = '推荐插件都已安装';
-          setStep('restart');
-          return null;
-        }
-        emitSelect();
         var okIds = [];
         var errors = [];
         var done = 0;
@@ -425,7 +562,7 @@
           }
           state.installError = errors.length ? '部分失败：' + errors.join('、') : '';
           state.installStatus = '已安装 ' + okIds.join('、');
-          setStep('restart');
+          enterInstalledCard();
         });
       })
       .catch(function (err) {
@@ -439,6 +576,45 @@
       });
   }
 
+  function onRunInstallEvent(ids) {
+    if (!state.active || state.aborted) return;
+    if (state.step === 'pick-plugins') {
+      state.step = 'click-install';
+    }
+    if (state.step !== 'click-install') return;
+    runBatchInstall(Array.isArray(ids) ? ids : [], false);
+  }
+
+  function goNext() {
+    if (state.step === 'welcome') {
+      beginGuide();
+      return;
+    }
+    if (state.step === 'sidebar') {
+      setStep('goto-market');
+      return;
+    }
+    if (state.step === 'goto-market') {
+      assistGotoMarket();
+      return;
+    }
+    if (state.step === 'pick-plugins') {
+      enterClickInstall();
+      return;
+    }
+    if (state.step === 'click-install') {
+      assistClickInstall();
+      return;
+    }
+    if (state.step === 'installed-card') {
+      if (hasPendingRestart()) {
+        setStep('restart-banner');
+      } else {
+        finish('done');
+      }
+    }
+  }
+
   function restartNow() {
     finish('done');
     if (window.BHChat && window.BHChat.restart) window.BHChat.restart();
@@ -448,32 +624,134 @@
     finish('done');
   }
 
+  function findSidebarTarget() {
+    var rows = document.querySelectorAll('.cpt-layout-config-content .left-side .row');
+    var fallbackMatch = null;
+    for (var i = 0; i < rows.length; i++) {
+      var text = String(rows[i].textContent || '').trim();
+      if (text === 'BetterHeyboxChat') return rows[i];
+      if (!fallbackMatch && text.indexOf('BetterHeyboxChat') !== -1) {
+        fallbackMatch = rows[i];
+      }
+    }
+    if (fallbackMatch) return fallbackMatch;
+    return document.querySelector('.betterheyboxchat-setting-block');
+  }
+
+  function findStepTarget(step) {
+    if (step === 'sidebar') return findSidebarTarget();
+    if (step === 'goto-market') return document.querySelector('[data-tour="tab-market"]');
+    if (step === 'pick-plugins') return document.querySelector('[data-tour="market-list"]');
+    if (step === 'click-install') return document.querySelector('[data-tour="batch-install-btn"]');
+    if (step === 'installed-card') return document.querySelector('[data-tour="first-plugin-card"]');
+    if (step === 'restart-banner') return document.querySelector('[data-tour="restart-banner"]');
+    return null;
+  }
+
+  function getStepSpec(step) {
+    if (step === 'welcome') {
+      return {
+        title: '欢迎使用 BetterHeyboxChat',
+        badge: '1 / 6',
+        center: true,
+        nextLabel: '开始',
+      };
+    }
+    if (step === 'sidebar') {
+      return {
+        title: 'BHC 设置入口',
+        badge: '2 / 6',
+        nextLabel: '下一步',
+      };
+    }
+    if (step === 'goto-market') {
+      return {
+        title: '打开插件市场',
+        badge: '3 / 6',
+        actionTip: '点一下高亮的「插件市场」继续',
+        waitAction: true,
+      };
+    }
+    if (step === 'pick-plugins') {
+      return {
+        title: '勾选常用插件',
+        badge: '4 / 6',
+        nextLabel: '选好了，下一步',
+      };
+    }
+    if (step === 'click-install') {
+      return {
+        title: '开始批量安装',
+        badge: '5 / 6',
+        actionTip: '点一下高亮的「批量安装」',
+        waitAction: true,
+      };
+    }
+    if (step === 'installed-card') {
+      return {
+        title: '管理已安装插件',
+        badge: '6 / 6',
+        nextLabel: '下一步',
+      };
+    }
+    if (step === 'restart-banner') {
+      return {
+        title: '重启后生效',
+        badge: '完成',
+        isFinalRestart: true,
+      };
+    }
+    return null;
+  }
+
   function injectStyle() {
     if (document.getElementById(STYLE_ID)) return;
     var style = document.createElement('style');
     style.id = STYLE_ID;
     style.textContent = [
-      '#bhchat-onboard-host{position:fixed;inset:0;pointer-events:none;z-index:14000}',
-      '#bhchat-onboard-host.is-welcome{pointer-events:auto}',
-      '.bhchat-onboard-mask{position:absolute;inset:0;background:var(--opacity-s5,rgba(0,0,0,.7));display:flex;align-items:center;justify-content:center}',
-      '.bhchat-onboard-card{width:min(420px,calc(100vw - 48px));max-height:min(76vh,560px);display:flex;flex-direction:column;border-radius:12px;background:var(--fill-1,#36393e);color:var(--text-1,#fff);box-shadow:0 12px 40px rgba(0,0,0,.4);overflow:hidden;pointer-events:auto;transition:transform .2s ease,opacity .2s ease,width .2s ease}',
-      'html[theme=light] .bhchat-onboard-card,body[theme=light] .bhchat-onboard-card{background:var(--fill-1,#fff);color:var(--text-1,#000);box-shadow:0 12px 40px rgba(0,0,0,.18)}',
-      '.bhchat-onboard-card.is-docked{position:absolute;right:20px;bottom:20px;width:min(360px,calc(100vw - 40px));max-height:min(56vh,420px)}',
-      '.bhchat-onboard-head{padding:20px 20px 12px;background:var(--brand-h,#2d7d46);flex-shrink:0}',
-      '.bhchat-onboard-head .title{font-weight:700;font-size:16px;line-height:22px;color:#fff}',
-      '.bhchat-onboard-head .desc{margin-top:6px;font-size:13px;line-height:18px;color:hsla(0,0%,100%,.5)}',
-      '.bhchat-onboard-body{padding:16px 20px 0;overflow-y:auto;min-height:0;flex:1;scrollbar-width:thin}',
-      '.bhchat-onboard-text{margin:0 0 10px;font-size:14px;line-height:22px;color:var(--text-2,#d2d3d7);white-space:pre-wrap;word-break:break-word}',
-      'html[theme=light] .bhchat-onboard-text,body[theme=light] .bhchat-onboard-text{color:var(--text-2,#32373c)}',
-      '.bhchat-onboard-list{margin:0;padding:0 0 8px 18px;font-size:13px;line-height:20px;color:var(--text-2,#d2d3d7)}',
-      'html[theme=light] .bhchat-onboard-list,body[theme=light] .bhchat-onboard-list{color:var(--text-2,#32373c)}',
-      '.bhchat-onboard-list li{margin:0 0 8px}',
-      '.bhchat-onboard-list strong{color:var(--text-1,#fff)}',
-      'html[theme=light] .bhchat-onboard-list strong,body[theme=light] .bhchat-onboard-list strong{color:var(--text-1,#000)}',
-      '.bhchat-onboard-error{margin:0 0 8px;font-size:13px;line-height:20px;color:var(--f-error-text,#f64e54)}',
-      '.bhchat-onboard-progress{margin:8px 0;height:6px;border-radius:3px;overflow:hidden;background:var(--opacity-2,rgba(255,255,255,.14))}',
-      '.bhchat-onboard-progress-bar{height:100%;background:var(--brand-text,#7dd95e);transition:width .2s ease}',
-      '.bhchat-onboard-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:8px;padding:16px 20px 20px;flex-shrink:0}',
+      '#bhchat-onboard-host{position:fixed;inset:0;pointer-events:none;z-index:14000;opacity:0;transition:opacity .24s ease}',
+      '#bhchat-onboard-host.is-visible{opacity:1}',
+      '.bhc-tour-mask-piece{position:fixed;z-index:14001;background:var(--opacity-s5,rgba(0,0,0,.68));pointer-events:auto;transition:top .36s cubic-bezier(.22,1,.36,1),left .36s cubic-bezier(.22,1,.36,1),width .36s cubic-bezier(.22,1,.36,1),height .36s cubic-bezier(.22,1,.36,1)}',
+      'html[theme=light] .bhc-tour-mask-piece,body[theme=light] .bhc-tour-mask-piece{background:var(--opacity-s5,rgba(0,0,0,.56))}',
+      '.bhc-tour-ring{position:fixed;z-index:14005;box-sizing:border-box;border-radius:10px;border:2px solid var(--brand-text,#7dd95e);box-shadow:0 0 0 4px rgba(125,217,94,.22);pointer-events:none;opacity:1;transition:top .36s cubic-bezier(.22,1,.36,1),left .36s cubic-bezier(.22,1,.36,1),width .36s cubic-bezier(.22,1,.36,1),height .36s cubic-bezier(.22,1,.36,1),opacity .22s ease;animation:bhc-tour-pulse 1.8s infinite}',
+      'html[theme=light] .bhc-tour-ring,body[theme=light] .bhc-tour-ring{border-color:var(--brand-text,#1c7c3e)}',
+      '.bhc-tour-ring.is-hidden{opacity:0}',
+      '@keyframes bhc-tour-pulse{0%,100%{box-shadow:0 0 0 3px rgba(125,217,94,.25)}50%{box-shadow:0 0 0 7px rgba(125,217,94,.08)}}',
+      '.bhc-tour-popover{position:fixed;z-index:14020;width:344px;max-width:calc(100vw - 24px);border-radius:12px;background:var(--fill-1,#2b2d31);color:var(--text-1,#f2f3f5);border:1px solid var(--border-2,rgba(255,255,255,.14));box-shadow:0 18px 48px rgba(0,0,0,.48);overflow:hidden;pointer-events:auto;transition:top .36s cubic-bezier(.22,1,.36,1),left .36s cubic-bezier(.22,1,.36,1),width .36s cubic-bezier(.22,1,.36,1)}',
+      'html[theme=light] .bhc-tour-popover,body[theme=light] .bhc-tour-popover{background:var(--fill-1,#fff);color:var(--text-1,#1e2124);border-color:var(--border-2,rgba(0,0,0,.13));box-shadow:0 18px 48px rgba(0,0,0,.18)}',
+      '.bhc-tour-popover.is-center{width:410px}',
+      '@keyframes bhc-tour-step-fade{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}',
+      '.bhc-tour-inner.is-swapping{animation:bhc-tour-step-fade .24s cubic-bezier(.22,1,.36,1) both}',
+      '.bhc-tour-head{padding:13px 16px;background:var(--brand-fill,#248046);color:#fff;display:flex;align-items:center;justify-content:space-between;gap:10px}',
+      '.bhc-tour-title{font-size:14.5px;font-weight:800;line-height:20px;color:#fff}',
+      '.bhc-tour-step{font-size:11.5px;font-weight:700;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.18);color:#fff;flex-shrink:0}',
+      '.bhc-tour-body{padding:14px 16px 6px;font-size:13px;line-height:1.6;color:var(--text-2,#b5bac1);max-height:50vh;overflow-y:auto;scrollbar-width:thin}',
+      'html[theme=light] .bhc-tour-body,body[theme=light] .bhc-tour-body{color:var(--text-2,#4e5058)}',
+      '.bhc-tour-body p{margin:0 0 8px}',
+      '.bhc-tour-body p:last-child{margin-bottom:0}',
+      '.bhc-tour-body strong{color:var(--text-1,#f2f3f5);font-weight:700}',
+      'html[theme=light] .bhc-tour-body strong,body[theme=light] .bhc-tour-body strong{color:var(--text-1,#1e2124)}',
+      '.bhc-tour-action-tip{margin-top:10px;padding:7px 10px;border-radius:7px;background:var(--fill-select,rgba(125,217,94,.14));color:var(--brand-text,#7dd95e);font-size:12px;font-weight:700;line-height:1.45}',
+      'html[theme=light] .bhc-tour-action-tip,body[theme=light] .bhc-tour-action-tip{background:var(--fill-select,rgba(36,128,70,.1));color:var(--brand-text,#1c7c3e)}',
+      '.bhc-tour-status{margin-top:8px;font-size:12px;line-height:1.5;color:var(--text-2,#b5bac1)}',
+      'html[theme=light] .bhc-tour-status,body[theme=light] .bhc-tour-status{color:var(--text-2,#4e5058)}',
+      '.bhc-tour-error{margin-top:8px;font-size:12.5px;line-height:1.5;color:var(--f-error-text,#f64e54)}',
+      '.bhc-tour-progress{margin-top:8px;height:6px;border-radius:999px;overflow:hidden;background:var(--opacity-2,rgba(255,255,255,.14))}',
+      'html[theme=light] .bhc-tour-progress,body[theme=light] .bhc-tour-progress{background:var(--opacity-2,rgba(0,0,0,.1))}',
+      '.bhc-tour-progress-bar{height:100%;border-radius:999px;background:var(--brand-text,#7dd95e);transition:width .2s ease}',
+      'html[theme=light] .bhc-tour-progress-bar,body[theme=light] .bhc-tour-progress-bar{background:var(--brand-text,#1c7c3e)}',
+      '.bhc-tour-foot{padding:10px 16px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+      '.bhc-tour-foot-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+      '#bhchat-onboard-host .bhchat-btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;height:30px;padding:0 12px;border:none;border-radius:6px;font-family:inherit;font-size:12.5px;font-weight:700;line-height:16px;cursor:pointer;user-select:none;white-space:nowrap;transition:filter .14s ease,opacity .14s ease}',
+      '#bhchat-onboard-host .bhchat-btn:hover:not(:disabled){filter:brightness(1.08)}',
+      '#bhchat-onboard-host .bhchat-btn:disabled{opacity:.45;cursor:not-allowed;filter:none}',
+      '#bhchat-onboard-host .bhchat-btn-primary{background:var(--brand-fill,#248046);color:#fff}',
+      '#bhchat-onboard-host .bhchat-btn-secondary{background:var(--fill-button,#43464d);color:var(--text-1,#f2f3f5)}',
+      'html[theme=light] #bhchat-onboard-host .bhchat-btn-secondary,body[theme=light] #bhchat-onboard-host .bhchat-btn-secondary{background:var(--fill-button,#e3e5e8);color:var(--text-1,#1e2124)}',
+      '#bhchat-onboard-host .bhchat-btn-ghost{background:transparent;color:var(--text-2,#b5bac1);border:1px solid var(--border-2,rgba(255,255,255,.14))}',
+      'html[theme=light] #bhchat-onboard-host .bhchat-btn-ghost,body[theme=light] #bhchat-onboard-host .bhchat-btn-ghost{color:var(--text-2,#4e5058);border-color:var(--border-2,rgba(0,0,0,.13))}',
+      '#bhchat-onboard-host .bhchat-btn-warn{background:#d98200;color:#fff}',
+      '#bhchat-onboard-host .bhchat-btn-danger{background:var(--f-error-fill,#d83c3e);color:#fff}',
     ].join('');
     document.head.appendChild(style);
   }
@@ -483,14 +761,51 @@
     if (el) return el;
     el = document.createElement('div');
     el.id = HOST_ID;
+    el.style.display = 'none';
     (document.body || document.documentElement).appendChild(el);
     return el;
   }
 
-  function clearHost() {
-    var el = document.getElementById(HOST_ID);
-    if (el) el.innerHTML = '';
-    if (el) el.className = '';
+  function ensureTourDom(root) {
+    if (tourDom && tourDom.root === root && tourDom.popover && tourDom.popover.parentNode === root) {
+      return tourDom;
+    }
+    root.innerHTML = '';
+
+    function makeMask() {
+      var piece = document.createElement('div');
+      piece.className = 'bhc-tour-mask-piece';
+      root.appendChild(piece);
+      return piece;
+    }
+
+    var topM = makeMask();
+    var bottomM = makeMask();
+    var leftM = makeMask();
+    var rightM = makeMask();
+
+    var ring = document.createElement('div');
+    ring.className = 'bhc-tour-ring is-hidden';
+    root.appendChild(ring);
+
+    var popover = document.createElement('div');
+    popover.className = 'bhc-tour-popover';
+    var inner = document.createElement('div');
+    inner.className = 'bhc-tour-inner';
+    popover.appendChild(inner);
+    root.appendChild(popover);
+
+    tourDom = {
+      root: root,
+      top: topM,
+      bottom: bottomM,
+      left: leftM,
+      right: rightM,
+      ring: ring,
+      popover: popover,
+      inner: inner,
+    };
+    return tourDom;
   }
 
   function makeBtn(label, kind, onClick, disabled) {
@@ -507,179 +822,436 @@
     return btn;
   }
 
-  function addSkip(actions) {
-    actions.appendChild(makeBtn('跳过', 'secondary', skip));
-  }
-
-  function renderWelcome(root) {
-    root.className = 'is-welcome';
-    var mask = document.createElement('div');
-    mask.className = 'bhchat-onboard-mask';
-    var card = document.createElement('div');
-    card.className = 'bhchat-onboard-card';
-    var head = document.createElement('div');
-    head.className = 'bhchat-onboard-head';
-    head.innerHTML = '<div class="title">BetterHeyboxChat</div><div class="desc">新手指导</div>';
-    var body = document.createElement('div');
-    body.className = 'bhchat-onboard-body';
-    var text = document.createElement('p');
-    text.className = 'bhchat-onboard-text';
-    text.textContent = WELCOME_LINES.join('\n');
-    body.appendChild(text);
-    var actions = document.createElement('div');
-    actions.className = 'bhchat-onboard-actions';
-    addSkip(actions);
-    actions.appendChild(makeBtn('开始', 'primary', beginGuide));
-    card.appendChild(head);
-    card.appendChild(body);
-    card.appendChild(actions);
-    mask.appendChild(card);
-    root.appendChild(mask);
-  }
-
-  function renderDocked(root, title, desc, bodyFill, extraBtns) {
-    root.className = '';
-    var card = document.createElement('div');
-    card.className = 'bhchat-onboard-card is-docked';
-    var head = document.createElement('div');
-    head.className = 'bhchat-onboard-head';
-    var h = document.createElement('div');
-    h.className = 'title';
-    h.textContent = title;
-    var d = document.createElement('div');
-    d.className = 'desc';
-    d.textContent = desc || '新手指导';
-    head.appendChild(h);
-    head.appendChild(d);
-    var body = document.createElement('div');
-    body.className = 'bhchat-onboard-body';
-    bodyFill(body);
-    var actions = document.createElement('div');
-    actions.className = 'bhchat-onboard-actions';
-    addSkip(actions);
-    (extraBtns || []).forEach(function (btn) {
-      actions.appendChild(btn);
-    });
-    card.appendChild(head);
-    card.appendChild(body);
-    card.appendChild(actions);
-    root.appendChild(card);
-  }
-
-  function appendText(body, value) {
+  function appendParagraph(parent, parts) {
     var p = document.createElement('p');
-    p.className = 'bhchat-onboard-text';
-    p.textContent = value;
-    body.appendChild(p);
+    parts.forEach(function (part) {
+      if (typeof part === 'string') {
+        p.appendChild(document.createTextNode(part));
+      } else if (part && part.strong) {
+        var strong = document.createElement('strong');
+        strong.textContent = part.strong;
+        p.appendChild(strong);
+      }
+    });
+    parent.appendChild(p);
+  }
+
+  function buildStepBody(step, spec) {
+    var body = document.createElement('div');
+    body.className = 'bhc-tour-body';
+
+    if (step === 'welcome') {
+      appendParagraph(body, ['欢迎使用 BetterHeyboxChat（下面简称 BHC）。']);
+      appendParagraph(body, [
+        'BHC 本身只是一个插件框架，各种功能都靠装插件实现。接下来带你认一下设置入口，再把常用插件装上，半分钟就能搞定。',
+      ]);
+    } else if (step === 'sidebar') {
+      appendParagraph(body, [
+        '以后打开黑盒语音设置，点左边这里的 ',
+        { strong: 'BetterHeyboxChat' },
+        ' 就能进来管插件和更新。',
+      ]);
+    } else if (step === 'goto-market') {
+      appendParagraph(body, [
+        '插件都在顶部的 ',
+        { strong: '插件市场' },
+        ' 里，想装什么直接去那儿找。',
+      ]);
+    } else if (step === 'pick-plugins') {
+      appendParagraph(body, [
+        '我先帮你勾了几款大家常用的插件（社区主页、屏幕共享弹幕、自定义房间背景等）。不想要的可以直接点掉，想多装也可以自己勾。',
+      ]);
+    } else if (step === 'click-install') {
+      appendParagraph(body, ['选好后点下面这个按钮就能开始安装，装完不会直接重启打断你。']);
+      if (state.installing || state.installStatus) {
+        var statusEl = document.createElement('div');
+        statusEl.className = 'bhc-tour-status';
+        statusEl.textContent = state.installStatus || '正在安装…';
+        body.appendChild(statusEl);
+      }
+      if (state.installing) {
+        var track = document.createElement('div');
+        track.className = 'bhc-tour-progress';
+        var bar = document.createElement('div');
+        bar.className = 'bhc-tour-progress-bar';
+        bar.style.width = state.percent + '%';
+        track.appendChild(bar);
+        body.appendChild(track);
+      }
+      if (state.installError) {
+        var errEl = document.createElement('div');
+        errEl.className = 'bhc-tour-error';
+        errEl.textContent = state.installError;
+        body.appendChild(errEl);
+      }
+    } else if (step === 'installed-card') {
+      appendParagraph(body, [
+        '装好的插件都在这一页管。右边有启停开关，带独立设置的插件会有「设置」按钮，更新和卸载也都在同一行里。',
+      ]);
+      if (state.installStatus) {
+        var doneTip = document.createElement('div');
+        doneTip.className = 'bhc-tour-action-tip';
+        doneTip.textContent = state.installStatus;
+        body.appendChild(doneTip);
+      }
+      if (state.installError) {
+        var partErr = document.createElement('div');
+        partErr.className = 'bhc-tour-error';
+        partErr.textContent = state.installError;
+        body.appendChild(partErr);
+      }
+    } else if (step === 'restart-banner') {
+      appendParagraph(body, [
+        '装、卸或者开关插件之后，上面都会出现这个提示条。等手里事忙完再点 ',
+        { strong: '立即重启客户端' },
+        ' 就行，重启后会自动回到刚才的频道和页面。',
+      ]);
+    }
+
+    if (spec.actionTip && !(step === 'click-install' && (state.installing || state.installError))) {
+      var tip = document.createElement('div');
+      tip.className = 'bhc-tour-action-tip';
+      tip.textContent = spec.actionTip;
+      body.appendChild(tip);
+    }
+
+    return body;
+  }
+
+  function buildStepFooter(step, spec) {
+    var foot = document.createElement('div');
+    foot.className = 'bhc-tour-foot';
+    foot.appendChild(makeBtn('跳过', 'ghost', skip));
+
+    var right = document.createElement('div');
+    right.className = 'bhc-tour-foot-right';
+
+    if (spec.isFinalRestart) {
+      right.appendChild(makeBtn('稍后重启', 'secondary', later));
+      right.appendChild(makeBtn('立即重启', 'warn', restartNow));
+    } else if (step === 'click-install') {
+      if (state.installing) {
+        right.appendChild(makeBtn('安装中…', 'primary', function () {}, true));
+      } else if (state.installError) {
+        right.appendChild(makeBtn('重试', 'primary', retryInstall));
+      } else {
+        right.appendChild(makeBtn('帮我点', 'secondary', assistClickInstall));
+      }
+    } else if (spec.waitAction) {
+      right.appendChild(makeBtn('帮我点', 'secondary', goNext));
+    } else {
+      right.appendChild(makeBtn(spec.nextLabel || '下一步', 'primary', goNext));
+    }
+
+    foot.appendChild(right);
+    return foot;
+  }
+
+  function setMaskHole(dom, x1, y1, x2, y2, vw, vh) {
+    var h = Math.max(0, y2 - y1);
+    dom.top.style.top = '0px';
+    dom.top.style.left = '0px';
+    dom.top.style.width = vw + 'px';
+    dom.top.style.height = y1 + 'px';
+
+    dom.bottom.style.top = y2 + 'px';
+    dom.bottom.style.left = '0px';
+    dom.bottom.style.width = vw + 'px';
+    dom.bottom.style.height = Math.max(0, vh - y2) + 'px';
+
+    dom.left.style.top = y1 + 'px';
+    dom.left.style.left = '0px';
+    dom.left.style.width = x1 + 'px';
+    dom.left.style.height = h + 'px';
+
+    dom.right.style.top = y1 + 'px';
+    dom.right.style.left = x2 + 'px';
+    dom.right.style.width = Math.max(0, vw - x2) + 'px';
+    dom.right.style.height = h + 'px';
+  }
+
+  function computePopoverPos(rect, popW, popH) {
+    var vw = window.innerWidth || 1024;
+    var vh = window.innerHeight || 768;
+    var gap = 14;
+    var margin = 12;
+    var top = rect.bottom + gap;
+    var left = rect.left;
+    if (top + popH > vh - margin) {
+      if (rect.right + gap + popW <= vw - margin) {
+        left = rect.right + gap;
+        top = Math.max(margin, Math.min(rect.top, vh - popH - margin));
+      } else if (rect.top - gap - popH >= margin) {
+        top = rect.top - gap - popH;
+        left = Math.max(margin, Math.min(rect.left, vw - popW - margin));
+      } else {
+        top = Math.max(margin, vh - popH - margin);
+      }
+    }
+    if (left + popW > vw - margin) left = Math.max(margin, vw - popW - margin);
+    if (left < margin) left = margin;
+    if (top + popH > vh - margin) top = Math.max(margin, vh - popH - margin);
+    if (top < margin) top = margin;
+    return { top: Math.round(top), left: Math.round(left) };
+  }
+
+  function applyGeometry(allowScrollIntoView) {
+    if (!state.active || !tourDom) return;
+    var spec = getStepSpec(state.step);
+    if (!spec) return;
+
+    var dom = tourDom;
+    var vw = window.innerWidth || 1024;
+    var vh = window.innerHeight || 768;
+    var targetEl = spec.center ? null : findStepTarget(state.step);
+    var rect = targetEl && typeof targetEl.getBoundingClientRect === 'function'
+      ? targetEl.getBoundingClientRect()
+      : null;
+
+    if (spec.center || !rect || !rect.width || !rect.height) {
+      dom.popover.classList.add('is-center');
+      var popRect = typeof dom.popover.getBoundingClientRect === 'function'
+        ? dom.popover.getBoundingClientRect()
+        : { height: 200 };
+      var popW = Math.min(410, Math.max(240, vw - 24));
+      var popH = popRect.height || 200;
+      var cx = Math.round(vw / 2);
+      var cy = Math.round(vh / 2);
+      setMaskHole(dom, cx, cy, cx, cy, vw, vh);
+      dom.ring.classList.add('is-hidden');
+      dom.ring.style.top = cy + 'px';
+      dom.ring.style.left = cx + 'px';
+      dom.ring.style.width = '0px';
+      dom.ring.style.height = '0px';
+      dom.popover.style.top = Math.max(12, Math.round((vh - popH) / 2)) + 'px';
+      dom.popover.style.left = Math.max(12, Math.round((vw - popW) / 2)) + 'px';
+      return;
+    }
+
+    if (
+      allowScrollIntoView &&
+      state.step === 'pick-plugins' &&
+      lastScrolledStep !== 'pick-plugins' &&
+      typeof targetEl.scrollIntoView === 'function'
+    ) {
+      lastScrolledStep = 'pick-plugins';
+      try {
+        targetEl.scrollIntoView({ block: 'nearest' });
+        rect = targetEl.getBoundingClientRect();
+      } catch (err) {}
+    }
+
+    var pad = 6;
+    var x1 = Math.max(0, Math.round(rect.left - pad));
+    var y1 = Math.max(0, Math.round(rect.top - pad));
+    var x2 = Math.min(vw, Math.round(rect.right + pad));
+    var y2 = Math.min(vh, Math.round(rect.bottom + pad));
+    if (state.step === 'pick-plugins') {
+      var maxY2 = Math.min(y2, vh - 110);
+      if (maxY2 > y1 + 80) y2 = maxY2;
+    }
+    var w = Math.max(0, x2 - x1);
+    var h = Math.max(0, y2 - y1);
+
+    setMaskHole(dom, x1, y1, x2, y2, vw, vh);
+    dom.ring.classList.remove('is-hidden');
+    dom.ring.style.top = y1 + 'px';
+    dom.ring.style.left = x1 + 'px';
+    dom.ring.style.width = w + 'px';
+    dom.ring.style.height = h + 'px';
+
+    dom.popover.classList.remove('is-center');
+    var measuredRect = typeof dom.popover.getBoundingClientRect === 'function'
+      ? dom.popover.getBoundingClientRect()
+      : { width: 344, height: 185 };
+    var measuredW = Math.min(344, Math.max(240, vw - 24));
+    var measuredH = measuredRect.height || 185;
+    var popPos = computePopoverPos({ top: y1, left: x1, right: x2, bottom: y2 }, measuredW, measuredH);
+    dom.popover.style.top = popPos.top + 'px';
+    dom.popover.style.left = popPos.left + 'px';
+  }
+
+  function applyCurrentGeometry(allowScrollIntoView) {
+    applyGeometry(allowScrollIntoView);
+  }
+
+  function setInstantTransitions(dom, instant) {
+    var val = instant ? 'none' : '';
+    dom.top.style.transition = val;
+    dom.bottom.style.transition = val;
+    dom.left.style.transition = val;
+    dom.right.style.transition = val;
+    dom.ring.style.transition = val;
+    dom.popover.style.transition = val;
+  }
+
+  function renderStepInner(dom, step, spec, stepChanged) {
+    if (stepChanged) {
+      dom.inner.classList.remove('is-swapping');
+      void dom.inner.offsetWidth;
+    }
+
+    dom.inner.innerHTML = '';
+
+    var head = document.createElement('div');
+    head.className = 'bhc-tour-head';
+    var title = document.createElement('span');
+    title.className = 'bhc-tour-title';
+    title.textContent = spec.title;
+    var badge = document.createElement('span');
+    badge.className = 'bhc-tour-step';
+    badge.textContent = spec.badge;
+    head.appendChild(title);
+    head.appendChild(badge);
+
+    dom.inner.appendChild(head);
+    dom.inner.appendChild(buildStepBody(step, spec));
+    dom.inner.appendChild(buildStepFooter(step, spec));
+
+    if (stepChanged) {
+      dom.inner.classList.add('is-swapping');
+    }
   }
 
   function render() {
     injectStyle();
     var root = host();
-    root.innerHTML = '';
     if (!state.active) {
-      clearHost();
+      root.classList.remove('is-visible');
+      root.style.display = 'none';
+      lastRenderedStep = '';
+      lastScrolledStep = '';
       return;
     }
-    if (state.step === 'welcome') {
-      renderWelcome(root);
+
+    var spec = getStepSpec(state.step);
+    if (!spec) {
+      finish('done');
       return;
     }
-    if (state.step === 'settings') {
-      renderDocked(
-        root,
-        'BHC 设置',
-        '入口',
-        function (body) {
-          appendText(body, '我帮你打开了官方设置。左侧侧栏里的「BetterHeyboxChat」就是以后找 BHC 的地方。');
-          appendText(body, '框架版本、插件开关、重看引导都在这一页。先认一下，下一步再进插件市场。');
-        },
-        [makeBtn('下一步', 'primary', goNext)],
-      );
-      return;
+
+    var wasHidden = root.style.display === 'none' || !root.style.display;
+    root.style.display = 'block';
+    var dom = ensureTourDom(root);
+    var stepChanged = lastRenderedStep !== state.step;
+    lastRenderedStep = state.step;
+
+    renderStepInner(dom, state.step, spec, stepChanged);
+
+    if (wasHidden) {
+      setInstantTransitions(dom, true);
+      applyGeometry(true);
+      void dom.popover.offsetWidth;
+      setInstantTransitions(dom, false);
+      requestFrame(function () {
+        if (state.active) root.classList.add('is-visible');
+      });
+    } else {
+      requestFrame(function () {
+        applyGeometry(stepChanged);
+      });
     }
-    if (state.step === 'market') {
-      renderDocked(
-        root,
-        '插件市场',
-        '管理插件',
-        function (body) {
-          appendText(body, '装、卸、更新都在这一页。以后从 BHC 设置里点插件市场的「设置」就能回来。');
-        },
-        [makeBtn('下一步', 'primary', goNext)],
-      );
-      return;
+  }
+
+  function scheduleReposition() {
+    if (!state.active || rafId) return;
+    rafId = requestFrame(function () {
+      rafId = 0;
+      if (!state.active) return;
+      applyGeometry(false);
+    });
+  }
+
+  function matchesSelector(el, selector) {
+    if (!el || el.nodeType !== 1) return false;
+    var fn = el.matches || el.matchesSelector || el.webkitMatchesSelector;
+    if (typeof fn === 'function') return fn.call(el, selector);
+    if (selector === '[data-tour="tab-market"]') {
+      return typeof el.getAttribute === 'function' && el.getAttribute('data-tour') === 'tab-market';
     }
-    if (state.step === 'usage') {
-      renderDocked(
-        root,
-        '装了之后怎么用',
-        '推荐插件',
-        function (body) {
-          var ul = document.createElement('ul');
-          ul.className = 'bhchat-onboard-list';
-          RECOMMENDED.forEach(function (item) {
-            var li = document.createElement('li');
-            var name = document.createElement('strong');
-            name.textContent = item.name;
-            li.appendChild(name);
-            li.appendChild(document.createTextNode('：' + item.usage));
-            ul.appendChild(li);
-          });
-          body.appendChild(ul);
-        },
-        [makeBtn('下一步', 'primary', goNext)],
-      );
-      return;
+    return false;
+  }
+
+  function closestBySelector(el, selector) {
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (matchesSelector(cur, selector)) return cur;
+      cur = cur.parentNode;
     }
-    if (state.step === 'install') {
-      renderDocked(
-        root,
-        '安装推荐插件',
-        '已在货架勾选',
-        function (body) {
-          appendText(body, '推荐项已勾选。点一次即可安装，不会自动重启。');
-          if (state.installStatus) appendText(body, state.installStatus);
-          if (state.installing) {
-            var bar = document.createElement('div');
-            bar.className = 'bhchat-onboard-progress';
-            var inner = document.createElement('div');
-            inner.className = 'bhchat-onboard-progress-bar';
-            inner.style.width = state.percent + '%';
-            bar.appendChild(inner);
-            body.appendChild(bar);
-          }
-          if (state.installError) {
-            var err = document.createElement('p');
-            err.className = 'bhchat-onboard-error';
-            err.textContent = state.installError;
-            body.appendChild(err);
-          }
-        },
-        [makeBtn(state.installing ? '安装中…' : '安装已勾选', 'primary', installRecommended, state.installing)],
-      );
-      return;
+    return null;
+  }
+
+  function onDocumentClickCapture(e) {
+    if (!state.active || state.aborted) return;
+    if (state.step === 'goto-market') {
+      var tabEl = closestBySelector(e && e.target, '[data-tour="tab-market"]');
+      if (tabEl) {
+        enterPickPlugins();
+      }
     }
-    if (state.step === 'restart') {
-      renderDocked(
-        root,
-        '重启后生效',
-        '可以稍后',
-        function (body) {
-          appendText(
-            body,
-            (state.installedIds.length ? '已安装 ' + state.installedIds.join('、') + '。' : '推荐插件已就绪。') +
-              '这些插件重启客户端后才会加载。',
-          );
-          if (state.installError) {
-            var err = document.createElement('p');
-            err.className = 'bhchat-onboard-error';
-            err.textContent = state.installError;
-            body.appendChild(err);
-          }
-        },
-        [makeBtn('稍后', 'secondary', later), makeBtn('立即重启', 'primary', restartNow)],
-      );
+  }
+
+  function isWithinHost(node) {
+    var root = document.getElementById(HOST_ID);
+    if (!root || !node) return false;
+    if (node === root) return true;
+    if (typeof root.contains === 'function') return root.contains(node);
+    return false;
+  }
+
+  function onMutations(mutations) {
+    if (!state.active) return;
+    for (var i = 0; i < mutations.length; i++) {
+      if (!isWithinHost(mutations[i].target)) {
+        scheduleReposition();
+        return;
+      }
+    }
+  }
+
+  function attachTracking() {
+    if (trackingAttached) return;
+    trackingAttached = true;
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', scheduleReposition);
+      window.addEventListener('scroll', scheduleReposition, true);
+    }
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('click', onDocumentClickCapture, true);
+    }
+    var observeTarget = document.body || document.documentElement;
+    if (typeof MutationObserver === 'function' && observeTarget) {
+      mutationObserver = new MutationObserver(onMutations);
+      try {
+        mutationObserver.observe(observeTarget, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class', 'style', 'hidden', 'disabled'],
+        });
+      } catch (err) {
+        mutationObserver = null;
+      }
+    }
+  }
+
+  function detachTracking() {
+    if (!trackingAttached) return;
+    trackingAttached = false;
+    if (rafId) {
+      cancelFrame(rafId);
+      rafId = 0;
+    }
+    if (typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', scheduleReposition);
+      window.removeEventListener('scroll', scheduleReposition, true);
+    }
+    if (typeof document.removeEventListener === 'function') {
+      document.removeEventListener('click', onDocumentClickCapture, true);
+    }
+    if (mutationObserver) {
+      mutationObserver.disconnect();
+      mutationObserver = null;
     }
   }
 
@@ -762,6 +1334,7 @@
       skip: skip,
       finish: finish,
     };
+    window.BHChat.on('onboard-run-install', onRunInstallEvent);
     window.BHChat.on('ready', boot);
     if (typeof window.BHChat.onReady === 'function') {
       window.BHChat.onReady(boot);

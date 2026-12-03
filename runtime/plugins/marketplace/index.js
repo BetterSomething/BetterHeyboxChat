@@ -78,6 +78,8 @@
   }
 
   var pendingOnboardIds = null;
+  var pendingBatchMode = null;
+  var pendingUpgradeIds = null;
   var marketplaceVm = null;
 
   function pluginsApi() {
@@ -91,6 +93,17 @@
     text = text.replace(/\s+/g, ' ').trim();
     if (max && text.length > max) text = text.slice(0, max);
     return text;
+  }
+
+  function safeHttpUrl(value) {
+    if (!value || typeof value !== 'string') return '';
+    try {
+      var parsed = new URL(value);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;
+    } catch (err) {
+      return '';
+    }
+    return '';
   }
 
   function stripLeadingV(ver) {
@@ -199,48 +212,6 @@
     }
   }
 
-  function isZipFile(file) {
-    return !!(file && /\.zip$/i.test(file.name || file.path || ''));
-  }
-
-  function readZipBuffer(file) {
-    return new Promise(function (resolve, reject) {
-      var reader = new FileReader();
-      reader.onload = function () {
-        resolve(reader.result);
-      };
-      reader.onerror = function () {
-        reject(new Error('读取 zip 失败'));
-      };
-      reader.readAsArrayBuffer(file);
-    });
-  }
-
-  function inspectAndPending(file) {
-    var api = pluginsApi();
-    var osPath = filePathOf(file);
-    if (isZipFile(file) && osPath && api.inspectZipPath) {
-      return Promise.resolve(api.inspectZipPath(osPath)).then(function (preview) {
-        return { preview: preview, zipPath: osPath };
-      });
-    }
-    if (isZipFile(file) && api.inspectZipBuffer) {
-      return readZipBuffer(file).then(function (buf) {
-        return Promise.resolve(api.inspectZipBuffer(buf)).then(function (preview) {
-          return { preview: preview, zipBuffer: buf };
-        });
-      });
-    }
-    if (osPath && api.inspectFolderPath) {
-      return Promise.resolve(api.inspectFolderPath(osPath)).then(function (preview) {
-        return { preview: preview, folderPath: osPath };
-      });
-    }
-    return Promise.resolve({
-      preview: { ok: false, error: '无法识别该文件，请选择 zip 或插件文件夹' },
-    });
-  }
-
   function fallbackInstallFromPending(pending, opts) {
     var api = pluginsApi();
     opts = opts || {};
@@ -257,9 +228,6 @@
         }),
       );
     }
-    if (pending.zipPath && api.installZipPath) return Promise.resolve(api.installZipPath(pending.zipPath));
-    if (pending.zipBuffer && api.installZipBuffer) return Promise.resolve(api.installZipBuffer(pending.zipBuffer));
-    if (pending.folderPath && api.installFolderPath) return Promise.resolve(api.installFolderPath(pending.folderPath));
     if (rawPreview && api.installPreview) return Promise.resolve(api.installPreview(rawPreview));
     return Promise.resolve({ ok: false, error: '安装数据不完整' });
   }
@@ -359,8 +327,19 @@
     return next;
   }
 
-  function hCheck(h, on, disabled) {
-    return h('span', { class: { 'bhchat-check': true, on: !!on, 'is-disabled': !!disabled } });
+  function hMarketCheckbox(h, checked, disabled) {
+    return h(
+      'span',
+      {
+        class: {
+          'bhc-checkbox': true,
+          checked: !!checked,
+          'is-disabled': !!disabled,
+        },
+        attrs: { 'aria-hidden': 'true' },
+      },
+      checked ? '✓' : '',
+    );
   }
 
   function buildPanelComponent() {
@@ -372,7 +351,6 @@
           dialog: null,
           busy: false,
           catalogSelected: {},
-          userSelected: {},
           userPlugins: [],
           catalog: [],
           mirror: DEFAULT_MIRROR,
@@ -380,14 +358,22 @@
           localRoot: '',
           loadingCatalog: false,
           progress: null,
-          activeTab: 'catalog',
-          localDebugExpanded: false,
+          searchQuery: '',
+          filterMode: 'all',
+          sourceDrawerOpen: false,
+          batchMode: false,
+          panelIds: [],
         };
       },
       created: function () {
         var self = this;
         marketplaceVm = this;
         this.refreshInstalled();
+        this.syncPanels();
+        if (pendingBatchMode !== null) {
+          this.setBatchMode(pendingBatchMode);
+          pendingBatchMode = null;
+        }
         loadSettings().then(function (settings) {
           self.mirror = settings.mirror || DEFAULT_MIRROR;
           self.localDebug = !!settings.localDebug;
@@ -405,13 +391,26 @@
           this._onPluginChanged = function () {
             self.syncUserPluginsFromRuntime();
           };
+          this._onPanelRegistered = function () {
+            self.syncPanels();
+          };
           window.BHChat.on('plugin-enabled-changed', this._onPluginChanged);
+          window.BHChat.on('panel-registered', this._onPanelRegistered);
         }
+      },
+      activated: function () {
+        this.syncUserPluginsFromRuntime();
+        this.syncPanels();
       },
       beforeDestroy: function () {
         if (this._onDialogKey) document.removeEventListener('keydown', this._onDialogKey);
-        if (this._onPluginChanged && window.BHChat && window.BHChat.off) {
-          window.BHChat.off('plugin-enabled-changed', this._onPluginChanged);
+        if (window.BHChat && window.BHChat.off) {
+          if (this._onPluginChanged) {
+            window.BHChat.off('plugin-enabled-changed', this._onPluginChanged);
+          }
+          if (this._onPanelRegistered) {
+            window.BHChat.off('panel-registered', this._onPanelRegistered);
+          }
         }
         clearRawPending();
         if (marketplaceVm === this) marketplaceVm = null;
@@ -463,6 +462,29 @@
             children,
           );
         },
+        syncPanels: function () {
+          var list = (window.BHChat && window.BHChat.listPanels && window.BHChat.listPanels()) || [];
+          this.panelIds = list
+            .map(function (p) {
+              return p && p.id ? String(p.id) : '';
+            })
+            .filter(Boolean);
+        },
+        hasPluginPanel: function (id) {
+          if (!id) return false;
+          if (window.BHChat && typeof window.BHChat.listPanels === 'function') {
+            var panels = window.BHChat.listPanels() || [];
+            for (var i = 0; i < panels.length; i++) {
+              if (panels[i] && panels[i].id === id) return true;
+            }
+            return false;
+          }
+          return this.panelIds.indexOf(id) !== -1;
+        },
+        onOpenPluginPanel: function (id) {
+          if (!id || !window.BHChat || typeof window.BHChat.openPanel !== 'function') return;
+          window.BHChat.openPanel(id);
+        },
         syncUserPluginsFromRuntime: function () {
           var list = (window.BHChat && window.BHChat.listPlugins && window.BHChat.listPlugins()) || [];
           this.userPlugins = list.filter(function (item) {
@@ -502,8 +524,40 @@
             return self.isItemCompatible(item);
           });
         },
+        filteredCatalogItems: function () {
+          var q = String(this.searchQuery || '').trim().toLowerCase();
+          var installed = this.installedMap();
+          var mode = this.filterMode;
+          return (this.catalog || []).filter(function (item) {
+            if (!item || !item.id) return false;
+            var local = installed[item.id];
+            var hasUpdate = !!(local && versionNewer(item.version, local.version));
+            if (mode === 'uninstalled' && local) return false;
+            if (mode === 'updatable' && !hasUpdate) return false;
+            if (!q) return true;
+            var name = String(item.name || '').toLowerCase();
+            var id = String(item.id || '').toLowerCase();
+            var desc = String(item.desc || '').toLowerCase();
+            return name.indexOf(q) !== -1 || id.indexOf(q) !== -1 || desc.indexOf(q) !== -1;
+          });
+        },
         catalogLocalRoot: function () {
           return this.localDebug ? String(this.localRoot || '').trim() : '';
+        },
+        emitCatalogSync: function () {
+          if (!window.BHChat) return;
+          var snapshot = (this.catalog || []).slice();
+          window.BHChat._marketplaceCatalog = snapshot;
+          if (typeof window.BHChat.emit === 'function') {
+            window.BHChat.emit('marketplace-catalog', {
+              catalog: snapshot,
+              settings: {
+                mirror: this.mirror,
+                localDebug: !!this.localDebug,
+                localRoot: this.localRoot || '',
+              },
+            });
+          }
         },
         persistSettings: function (status) {
           var self = this;
@@ -514,6 +568,7 @@
           })
             .then(function () {
               self.clearProgress(status || '');
+              self.emitCatalogSync();
               self.refreshCatalog();
             })
             .catch(function (err) {
@@ -541,11 +596,13 @@
               self.loadingCatalog = false;
               if (!result || !result.ok) {
                 self.catalog = [];
+                self.emitCatalogSync();
                 self.clearProgress('');
                 self.error = (result && result.error) || '拉取货架失败';
                 return;
               }
               self.catalog = result.plugins || [];
+              self.emitCatalogSync();
               self.clearProgress(
                 self.catalog.length
                   ? self.localDebug
@@ -559,13 +616,40 @@
                 pendingOnboardIds = null;
                 self.applyOnboardSelect(toSelect);
               }
+              if (pendingUpgradeIds) {
+                var toUpgrade = pendingUpgradeIds;
+                pendingUpgradeIds = null;
+                self.handleUpgradeRequest(toUpgrade);
+              }
             })
             .catch(function (err) {
               self.loadingCatalog = false;
               self.catalog = [];
+              self.emitCatalogSync();
               self.clearProgress('');
               self.error = (err && err.message) || '拉取货架失败';
             });
+        },
+        onSearchInput: function (e) {
+          this.searchQuery = e && e.target ? e.target.value : '';
+        },
+        setFilterMode: function (mode) {
+          this.filterMode = mode === 'uninstalled' || mode === 'updatable' ? mode : 'all';
+        },
+        toggleSourceDrawer: function () {
+          this.sourceDrawerOpen = !this.sourceDrawerOpen;
+        },
+        setBatchMode: function (on) {
+          this.batchMode = !!on;
+          if (!this.batchMode) {
+            this.catalogSelected = {};
+          }
+        },
+        onToggleBatchMode: function () {
+          this.setBatchMode(!this.batchMode);
+        },
+        onMirrorInput: function (e) {
+          this.mirror = e && e.target ? e.target.value : '';
         },
         onSaveMirror: function () {
           this.mirror = sanitize(this.mirror, 300) || DEFAULT_MIRROR;
@@ -600,22 +684,6 @@
           this.error = '';
           this.persistSettings('已保存本地仓路径');
         },
-        onPickZip: function () {
-          if (this.$refs.zipInput) this.$refs.zipInput.click();
-        },
-        onPickFolder: function () {
-          if (this.$refs.folderInput) this.$refs.folderInput.click();
-        },
-        onZipChange: function (e) {
-          var file = e && e.target && e.target.files && e.target.files[0];
-          if (e && e.target) e.target.value = '';
-          if (file) this.beginInspect(file);
-        },
-        onFolderChange: function (e) {
-          var files = e && e.target && e.target.files;
-          if (e && e.target) e.target.value = '';
-          if (files && files.length) this.beginInspect(files[0]);
-        },
         selectedCatalogIds: function () {
           var self = this;
           var selected = this.catalogSelected || {};
@@ -627,12 +695,6 @@
               return item.id;
             });
         },
-        selectedUserPlugins: function () {
-          var selected = this.userSelected || {};
-          return this.userPlugins.filter(function (plugin) {
-            return !!selected[plugin.id];
-          });
-        },
         toggleSelected: function (mapName, id) {
           var next = cloneMap(this[mapName]);
           if (next[id]) delete next[id];
@@ -641,6 +703,7 @@
         },
         applyOnboardSelect: function (ids) {
           var self = this;
+          this.batchMode = true;
           var installed = this.installedMap();
           var catalog = this.catalog || [];
           var compatMap = {};
@@ -657,6 +720,7 @@
           this.catalogSelected = next;
         },
         onToggleCatalog: function (id) {
+          if (!this.batchMode) return;
           var catalog = this.catalog || [];
           for (var i = 0; i < catalog.length; i++) {
             if (catalog[i] && catalog[i].id === id) {
@@ -665,9 +729,6 @@
             }
           }
           this.toggleSelected('catalogSelected', id);
-        },
-        onToggleUser: function (id) {
-          this.toggleSelected('userSelected', id);
         },
         onSelectAllCatalog: function () {
           var compatItems = this.compatibleCatalogItems();
@@ -683,26 +744,13 @@
           }
           this.catalogSelected = next;
         },
-        onSelectAllUser: function () {
-          var ids = this.userPlugins.map(function (plugin) {
-            return plugin.id;
-          });
-          var allOn = ids.length > 0 && this.selectedUserPlugins().length === ids.length;
-          var next = {};
-          if (!allOn) {
-            ids.forEach(function (id) {
-              next[id] = true;
-            });
-          }
-          this.userSelected = next;
-        },
         openInstallDialog: function (dialogItems) {
           var frozenList = Object.freeze((dialogItems || []).slice());
           this.dialog = { mode: 'install', items: frozenList };
         },
         stageSinglePreview: function (rawPending) {
           var rawPreview = rawPending && rawPending.preview;
-          var safePreview = toSafeDialogPreview(rawPreview, false);
+          var safePreview = toSafeDialogPreview(rawPreview, !!(rawPending && rawPending.upgrade));
           if (!safePreview || !safePreview.manifest.id) return null;
           var id = safePreview.manifest.id;
           putRawPending(id, rawPending);
@@ -712,7 +760,7 @@
             preview: safePreview,
           });
         },
-        inspectRemoteItem: function (id) {
+        inspectRemoteItem: function (id, isUpgrade) {
           var api = pluginsApi();
           return Promise.resolve(
             api.inspectRemote({
@@ -728,52 +776,31 @@
             }
             return {
               ok: true,
-              rawPending: { preview: rawPreview, remoteId: id },
+              rawPending: { preview: rawPreview, remoteId: id, upgrade: !!isUpgrade },
             };
           });
         },
-        beginInspect: function (file) {
-          var self = this;
-          this.error = '';
-          this.setProgress(0, 1, '正在读取插件信息…');
-          inspectAndPending(file)
-            .then(function (rawPending) {
-              var rawPreview = rawPending && rawPending.preview;
-              if (!rawPreview || !rawPreview.ok) {
-                self.clearProgress('');
-                self.error = (rawPreview && rawPreview.error) || '无法解析插件包';
-                return;
-              }
-              clearRawPending();
-              var dialogItem = self.stageSinglePreview(rawPending);
-              if (!dialogItem) {
-                self.clearProgress('');
-                self.error = '无法解析插件清单';
-                return;
-              }
-              self.clearProgress('');
-              self.error = '';
-              self.openInstallDialog([dialogItem]);
-            })
-            .catch(function (err) {
-              self.clearProgress('');
-              self.error = (err && err.message) || '读取失败';
-            });
-        },
         onInstallRemote: function (item) {
           var self = this;
+          if (!item || !item.id) return;
           if (!this.isItemCompatible(item)) {
             this.error = '当前客户端版本过低，需要 ' + stripLeadingV(item.minClientVersion) + ' 及以上';
             return;
           }
           var api = pluginsApi();
           if (!api.inspectRemote) {
+            if (api.installRemote) {
+              this.openStreamInstallDialog([item.id]);
+              return;
+            }
             this.error = '在线安装接口不可用';
             return;
           }
+          var local = this.installedMap()[item.id];
+          var isUpgrade = !!(local && versionNewer(item.version, local.version));
           this.error = '';
-          this.setProgress(0, 1, '正在读取 ' + item.id + '…');
-          this.inspectRemoteItem(item.id)
+          this.setProgress(0, 1, '正在读取 ' + sanitize(item.name || item.id, 40) + '…');
+          this.inspectRemoteItem(item.id, isUpgrade)
             .then(function (result) {
               self.clearProgress('');
               if (!result.ok) {
@@ -794,13 +821,7 @@
               self.error = (err && err.message) || '下载失败';
             });
         },
-        onBatchInstall: function () {
-          var ids = this.selectedCatalogIds();
-          if (!ids.length) {
-            this.error = '请先勾选要安装的插件';
-            this.clearProgress('');
-            return;
-          }
+        openStreamInstallDialog: function (ids) {
           var api = pluginsApi();
           if (!api.installRemote && !api.inspectRemote) {
             this.error = '在线安装接口不可用';
@@ -813,9 +834,11 @@
           });
           clearRawPending();
           var dialogItems = [];
-          for (var i = 0; i < ids.length; i++) {
+          for (var i = 0; i < (ids || []).length; i++) {
             var entry = catalogMap[ids[i]];
-            if (!entry) continue;
+            if (!entry || !this.isItemCompatible(entry)) continue;
+            var local = installed[entry.id];
+            var isUpgrade = !!(local && versionNewer(entry.version, local.version));
             var safePreview = toSafeDialogPreview(
               {
                 manifest: entry,
@@ -824,7 +847,7 @@
                 source: this.localDebug ? 'local' : 'remote',
                 previewToken: '',
               },
-              !!installed[entry.id],
+              isUpgrade,
             );
             if (!safePreview) continue;
             dialogItems.push(
@@ -843,6 +866,43 @@
           this.error = '';
           this.clearProgress('');
           this.openInstallDialog(dialogItems);
+        },
+        handleUpgradeRequest: function (ids) {
+          var list = (ids || []).filter(Boolean);
+          if (!list.length) return;
+          if (list.length === 1) {
+            var targetId = list[0];
+            var catalog = this.catalog || [];
+            for (var i = 0; i < catalog.length; i++) {
+              if (catalog[i] && catalog[i].id === targetId) {
+                this.onInstallRemote(catalog[i]);
+                return;
+              }
+            }
+          }
+          this.openStreamInstallDialog(list);
+        },
+        onBatchInstall: function () {
+          var ids = this.selectedCatalogIds();
+          if (!ids.length) {
+            this.error = '请先勾选要安装的插件';
+            this.clearProgress('');
+            return;
+          }
+          if (
+            window.BHChat &&
+            window.BHChat.onboard &&
+            typeof window.BHChat.onboard.isActive === 'function' &&
+            window.BHChat.onboard.isActive()
+          ) {
+            this.error = '';
+            this.clearProgress('');
+            if (typeof window.BHChat.emit === 'function') {
+              window.BHChat.emit('onboard-run-install', ids.slice());
+            }
+            return;
+          }
+          this.openStreamInstallDialog(ids);
         },
         onCancelDialog: function () {
           if (this.busy) return;
@@ -898,9 +958,6 @@
             .then(function () {
               clearRawPending();
               self.busy = false;
-              if (window.BHChat && typeof window.BHChat.refreshUserPlugins === 'function') {
-                window.BHChat.refreshUserPlugins();
-              }
               self.refreshInstalled();
               if (!okIds.length) {
                 self.error = errors.length ? '安装失败：' + errors.join('、') : '安装失败';
@@ -908,6 +965,8 @@
                 return;
               }
               self.catalogSelected = {};
+              self.batchMode = false;
+              self.dialog = null;
               self.clearProgress(
                 '已安装 ' +
                   okIds.join('、') +
@@ -915,7 +974,6 @@
                   (errors.length ? ' 失败：' + errors.join('、') : ''),
               );
               self.error = errors.length ? '部分插件安装失败：' + errors.join('、') : '';
-              self.dialog = { mode: 'restart', afterInstall: true, names: okIds };
             })
             .catch(function (err) {
               clearRawPending();
@@ -924,478 +982,459 @@
               self.error = (err && err.message) || '安装失败';
             });
         },
-        onConfirmUninstall: function () {
-          var dialog = this.dialog;
-          if (!dialog || dialog.mode !== 'uninstall' || this.busy) return;
-          var api = pluginsApi();
-          var items = dialog.items || [];
-          var okIds = [];
-          var errors = [];
-          items.forEach(function (item) {
-            var plugin = item.plugin;
-            if (!plugin) return;
-            var result = api.uninstall && api.uninstall(plugin.id);
-            if (!result || !result.ok) {
-              errors.push(plugin.id);
-              return;
-            }
-            okIds.push(plugin.id);
-          });
-          if (window.BHChat && typeof window.BHChat.refreshUserPlugins === 'function') {
-            window.BHChat.refreshUserPlugins();
-          }
-          this.refreshInstalled();
-          if (!okIds.length) {
-            this.error = (errors.length ? '删除失败：' + errors.join('、') : '') || '卸载失败';
-            this.clearProgress('');
-            return;
-          }
-          this.dialog = null;
-          this.userSelected = {};
-          this.clearProgress(
-            '已删除 ' +
-              okIds.join('、') +
-              '，重启客户端后生效。' +
-              (errors.length ? ' 失败：' + errors.join('、') : ''),
-          );
-          this.error = errors.length ? '部分插件删除失败：' + errors.join('、') : '';
-        },
-        onUninstall: function (plugin) {
-          this.dialog = { mode: 'uninstall', items: [{ plugin: plugin }] };
-        },
-        onBatchDelete: function () {
-          var list = this.selectedUserPlugins();
-          if (!list.length) {
-            this.error = '请先勾选要删除的插件';
-            this.clearProgress('');
-            return;
-          }
-          this.error = '';
-          this.dialog = {
-            mode: 'uninstall',
-            items: list.map(function (plugin) {
-              return { plugin: plugin };
-            }),
-          };
-        },
-        onRestart: function () {
-          this.dialog = { mode: 'restart' };
-        },
-        onConfirmRestart: function () {
-          if (!this.dialog || this.dialog.mode !== 'restart') return;
-          this.dialog = null;
-          if (window.BHChat && window.BHChat.restart) window.BHChat.restart();
-        },
-        onMirrorInput: function (e) {
-          this.mirror = e && e.target ? e.target.value : '';
-        },
         onDialogMaskClick: function (e) {
           if (e && e.target === e.currentTarget) this.onCancelDialog();
         },
         stopBubble: function (e) {
           if (e && e.stopPropagation) e.stopPropagation();
         },
-        setActiveTab: function (tab) {
-          this.activeTab = tab === 'installed' ? 'installed' : 'catalog';
-          if (this.activeTab === 'installed') {
-            this.refreshInstalled();
-          }
-        },
-        toggleLocalDebug: function () {
-          this.localDebugExpanded = !this.localDebugExpanded;
-        },
       },
       render: function (h) {
         var self = this;
         var installed = this.installedMap();
-        var catalogIds = this.selectedCatalogIds();
+        var filteredItems = this.filteredCatalogItems();
         var compatItems = this.compatibleCatalogItems();
-        var userSelected = this.selectedUserPlugins();
-        var children = [
-          h('div', { class: 'bhchat-market-tabs', attrs: { role: 'tablist' } }, [
+        var catalogIds = this.selectedCatalogIds();
+        var allCompatSelected =
+          compatItems.length > 0 && catalogIds.length === compatItems.length;
+
+        var leftControls = [
+          h('input', {
+            class: 'bhc-input bhc-search',
+            attrs: {
+              type: 'text',
+              placeholder: '搜索插件市场…',
+              value: this.searchQuery,
+            },
+            domProps: { value: this.searchQuery },
+            on: { input: this.onSearchInput },
+          }),
+          h('div', { class: 'bhc-filter-pills' }, [
             h(
               'button',
               {
-                class: { 'bhchat-market-tab': true, active: this.activeTab === 'catalog' },
-                attrs: {
-                  type: 'button',
-                  role: 'tab',
-                  'aria-selected': this.activeTab === 'catalog' ? 'true' : 'false',
-                },
+                class: { 'bhc-filter-pill': true, active: this.filterMode === 'all' },
+                attrs: { type: 'button' },
                 on: {
                   click: function () {
-                    self.setActiveTab('catalog');
+                    self.setFilterMode('all');
                   },
                 },
               },
-              '在线插件',
+              this.catalog.length ? '全部 (' + this.catalog.length + ')' : '全部',
             ),
             h(
               'button',
               {
-                class: { 'bhchat-market-tab': true, active: this.activeTab === 'installed' },
-                attrs: {
-                  type: 'button',
-                  role: 'tab',
-                  'aria-selected': this.activeTab === 'installed' ? 'true' : 'false',
-                },
+                class: { 'bhc-filter-pill': true, active: this.filterMode === 'uninstalled' },
+                attrs: { type: 'button' },
                 on: {
                   click: function () {
-                    self.setActiveTab('installed');
+                    self.setFilterMode('uninstalled');
                   },
                 },
               },
-              '已安装',
+              '未安装',
+            ),
+            h(
+              'button',
+              {
+                class: { 'bhc-filter-pill': true, active: this.filterMode === 'updatable' },
+                attrs: { type: 'button' },
+                on: {
+                  click: function () {
+                    self.setFilterMode('updatable');
+                  },
+                },
+              },
+              '可更新',
             ),
           ]),
         ];
-        var catalogView = [
-          h('div', { class: 'cell-title' }, '在线货架'),
-          h('input', {
-            class: 'bhchat-input',
-            attrs: {
-              type: 'text',
-              placeholder: '加速源 URL 前缀（默认 https://gh.qmqaq.top/）',
-              value: this.mirror,
-            },
-            on: { input: this.onMirrorInput },
-          }),
-          h('div', { class: 'bhchat-actions' }, [
+        if (this.localDebug) {
+          leftControls.push(
+            h('span', { class: 'bhc-status-tag pending' }, '本地调试源已开启'),
+          );
+        }
+
+        var toolbar = h('div', { class: 'bhc-toolbar' }, [
+          h('div', { class: 'bhc-toolbar-left' }, leftControls),
+          h('div', { class: 'bhc-toolbar-right' }, [
             h(
               'button',
               {
-                class: 'bhchat-btn bhchat-btn-secondary',
-                attrs: { type: 'button', disabled: this.loadingCatalog ? 'disabled' : undefined },
-                on: { click: this.onSaveMirror },
+                class: {
+                  btn: true,
+                  'btn-sm': true,
+                  'btn-primary': this.batchMode,
+                  'btn-ghost': !this.batchMode,
+                },
+                attrs: { type: 'button' },
+                on: { click: this.onToggleBatchMode },
               },
-              '保存加速源',
+              this.batchMode ? '退出多选' : '批量安装',
             ),
             h(
               'button',
               {
-                class: 'bhchat-btn bhchat-btn-primary',
+                class: 'btn btn-sm btn-secondary',
                 attrs: { type: 'button', disabled: this.loadingCatalog ? 'disabled' : undefined },
                 on: { click: this.refreshCatalog },
               },
-              this.loadingCatalog ? '拉取中…' : '刷新货架',
+              this.loadingCatalog ? '拉取中…' : '刷新',
             ),
-          ]),
-          h('div', { class: 'bhchat-market-section-title' }, [
-            h('div', { class: 'cell-title' }, '本地调试'),
             h(
               'button',
               {
-                class: 'bhchat-btn bhchat-btn-secondary bhchat-debug-toggle',
-                attrs: { type: 'button', 'aria-expanded': this.localDebugExpanded ? 'true' : 'false' },
-                on: { click: this.toggleLocalDebug },
+                class: {
+                  btn: true,
+                  'btn-sm': true,
+                  'btn-primary': this.sourceDrawerOpen,
+                  'btn-secondary': !this.sourceDrawerOpen,
+                },
+                attrs: {
+                  type: 'button',
+                  'aria-expanded': this.sourceDrawerOpen ? 'true' : 'false',
+                },
+                on: { click: this.toggleSourceDrawer },
               },
-              this.localDebugExpanded ? '收起' : '展开',
+              '源与本地调试 ' + (this.sourceDrawerOpen ? '▴' : '▾'),
             ),
           ]),
-          h('p', { class: 'bhchat-debug-hint' }, '调试用，请勿乱填'),
-        ];
-        if (this.localDebugExpanded) {
-          catalogView.push(
+        ]);
+
+        var children = [toolbar];
+
+        if (this.sourceDrawerOpen) {
+          children.push(
+            h('div', { class: 'bhc-drawer' }, [
+              h('div', { class: 'bhc-drawer-row' }, [
+                h('div', [
+                  h('div', { class: 'bhc-drawer-label' }, '加速源前缀'),
+                  h(
+                    'div',
+                    { class: 'bhc-drawer-sub' },
+                    '连 GitHub 慢或连不上时走这个加速源；留空时会使用默认源',
+                  ),
+                ]),
+                h('div', { class: 'bhc-drawer-controls' }, [
+                  h('input', {
+                    class: 'bhc-input bhc-drawer-input',
+                    attrs: {
+                      type: 'text',
+                      placeholder: 'https://gh.qmqaq.top/',
+                      value: this.mirror,
+                    },
+                    domProps: { value: this.mirror },
+                    on: { input: this.onMirrorInput },
+                  }),
+                  h(
+                    'button',
+                    {
+                      class: 'btn btn-sm btn-primary',
+                      attrs: { type: 'button', disabled: this.loadingCatalog ? 'disabled' : undefined },
+                      on: { click: this.onSaveMirror },
+                    },
+                    '保存',
+                  ),
+                ]),
+              ]),
+              h('div', { class: 'bhc-drawer-row bhc-drawer-divider' }, [
+                h('div', [
+                  h('div', { class: 'bhc-drawer-label' }, '本地插件仓调试（开发者用）'),
+                  h(
+                    'div',
+                    { class: 'bhc-drawer-sub' },
+                    '打开后只从本地文件夹读插件，不会再去网上拉',
+                  ),
+                ]),
+                h('button', {
+                  class: { 'bhc-switch': true, on: !!this.localDebug },
+                  attrs: {
+                    type: 'button',
+                    role: 'switch',
+                    'aria-checked': this.localDebug ? 'true' : 'false',
+                  },
+                  on: { click: this.onToggleLocalDebug },
+                }),
+              ]),
+              h('div', { class: 'bhc-drawer-row' }, [
+                h('input', {
+                  class: 'bhc-input bhc-drawer-input',
+                  attrs: {
+                    type: 'text',
+                    placeholder: '本地插件仓绝对路径，例如 G:\\DevProject\\BetterHeyboxChat-plugins',
+                    value: this.localRoot,
+                  },
+                  domProps: { value: this.localRoot },
+                  on: { input: this.onLocalRootInput },
+                }),
+                h(
+                  'button',
+                  {
+                    class: 'btn btn-sm btn-secondary',
+                    attrs: { type: 'button' },
+                    on: { click: this.onPickLocalRoot },
+                  },
+                  '选择目录',
+                ),
+                h(
+                  'button',
+                  {
+                    class: 'btn btn-sm btn-primary',
+                    attrs: { type: 'button', disabled: this.loadingCatalog ? 'disabled' : undefined },
+                    on: { click: this.onSaveLocalRoot },
+                  },
+                  '保存',
+                ),
+                h('input', {
+                  ref: 'localRootInput',
+                  class: 'bhchat-file-hidden',
+                  attrs: {
+                    type: 'file',
+                    webkitdirectory: 'webkitdirectory',
+                    directory: 'directory',
+                    multiple: 'multiple',
+                  },
+                  on: { change: this.onLocalRootFolderChange },
+                }),
+              ]),
+            ]),
+          );
+        }
+
+        if (this.error) {
+          children.push(h('p', { class: 'bhchat-warn' }, this.error));
+        }
+
+        var statusNode = this.renderStatus(h);
+        if (statusNode) children.push(statusNode);
+
+        if (!filteredItems.length) {
+          var emptyMsg = this.loadingCatalog
+            ? '正在加载插件市场…'
+            : !this.catalog.length
+              ? '暂无可显示的货架插件，点击「刷新」重试。'
+              : '当前筛选条件下没有可显示的插件。';
+          children.push(
+            h(
+              'div',
+              { class: 'empty-state', attrs: { 'data-tour': 'market-list' } },
+              emptyMsg,
+            ),
+          );
+        } else {
+          var catalogRows = filteredItems.map(function (item) {
+            var local = installed[item.id];
+            var compat = self.isItemCompatible(item);
+            var hasUpdate = !!(local && versionNewer(item.version, local.version));
+            var checked = self.batchMode && compat && !!self.catalogSelected[item.id];
+            var selectable = self.batchMode && compat;
+
+            var titleRow = [
+              h('span', { class: 'bhc-plugin-name' }, sanitize(item.name || item.id, 80)),
+            ];
+            if (item.version) {
+              var dispVer = stripLeadingV(item.version);
+              titleRow.push(
+                h(
+                  'span',
+                  { class: 'bhc-plugin-ver' },
+                  sanitize(/^\d/.test(dispVer) ? 'v' + dispVer : dispVer, 32),
+                ),
+              );
+            }
+            if (!compat && item.minClientVersion) {
+              titleRow.push(
+                h(
+                  'span',
+                  { class: 'bhc-status-tag danger' },
+                  '需黑盒语音 v' + sanitize(stripLeadingV(item.minClientVersion), 32) + '+',
+                ),
+              );
+            } else if (hasUpdate) {
+              titleRow.push(
+                h(
+                  'span',
+                  { class: 'bhc-status-tag update' },
+                  '可更新（当前 v' + sanitize(stripLeadingV(local.version) || local.version, 32) + '）',
+                ),
+              );
+            } else if (local) {
+              titleRow.push(h('span', { class: 'bhc-status-tag running' }, '已安装'));
+            }
+
+            var metaChildren = [
+              h('span', '作者：' + (sanitize(item.author, 40) || '未知')),
+              h('span', 'ID：' + sanitize(item.id, 64)),
+            ];
+            var repoUrl = safeHttpUrl(item.repository || item.repo);
+            if (repoUrl) {
+              metaChildren.push(
+                h(
+                  'a',
+                  {
+                    class: 'bhc-link',
+                    attrs: { href: repoUrl, target: '_blank', rel: 'noopener noreferrer' },
+                    on: {
+                      click: function (e) {
+                        if (e && e.preventDefault) e.preventDefault();
+                        self.stopBubble(e);
+                        window.open(repoUrl, '_blank');
+                      },
+                    },
+                  },
+                  '仓库主页',
+                ),
+              );
+            }
+
+            var mainChildren = [
+              h('div', { class: 'bhc-plugin-title-row' }, titleRow),
+            ];
+            if (item.desc) {
+              mainChildren.push(
+                h('div', { class: 'bhc-plugin-desc' }, sanitize(item.desc, 140)),
+              );
+            }
+            mainChildren.push(h('div', { class: 'bhc-plugin-meta' }, metaChildren));
+
+            var actionNodes = [];
+            if (!compat) {
+              actionNodes.push(
+                h(
+                  'button',
+                  {
+                    class: 'btn btn-sm btn-secondary',
+                    attrs: { type: 'button', disabled: 'disabled' },
+                    on: { click: self.stopBubble },
+                  },
+                  '版本过低',
+                ),
+              );
+            } else {
+              if (local && local.loaded && self.hasPluginPanel(item.id)) {
+                actionNodes.push(
+                  h(
+                    'button',
+                    {
+                      class: 'btn btn-sm btn-secondary',
+                      attrs: { type: 'button' },
+                      on: {
+                        click: function (e) {
+                          self.stopBubble(e);
+                          self.onOpenPluginPanel(item.id);
+                        },
+                      },
+                    },
+                    '设置 ›',
+                  ),
+                );
+              }
+              var btnLabel = hasUpdate ? '更新' : local ? '重装' : '安装';
+              var btnClass = hasUpdate || !local ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-ghost';
+              actionNodes.push(
+                h(
+                  'button',
+                  {
+                    class: btnClass,
+                    attrs: { type: 'button' },
+                    on: {
+                      click: function (e) {
+                        self.stopBubble(e);
+                        self.onInstallRemote(item);
+                      },
+                    },
+                  },
+                  btnLabel,
+                ),
+              );
+            }
+
+            var cardChildren = [];
+            if (self.batchMode) {
+              cardChildren.push(hMarketCheckbox(h, checked, !compat));
+            }
+            cardChildren.push(h('div', { class: 'bhc-plugin-main' }, mainChildren));
+            cardChildren.push(h('div', { class: 'bhc-plugin-actions' }, actionNodes));
+
+            return h(
+              'div',
+              {
+                key: item.id,
+                attrs: { 'data-id': item.id },
+                class: {
+                  'bhc-plugin-card': true,
+                  'is-disabled-card': !compat,
+                  'is-selectable': selectable,
+                  'is-selected': checked,
+                },
+                on: selectable
+                  ? {
+                      click: function () {
+                        self.onToggleCatalog(item.id);
+                      },
+                    }
+                  : {},
+              },
+              cardChildren,
+            );
+          });
+
+          children.push(
             h(
               'div',
               {
-                class: 'row bhchat-row-click',
-                on: { click: this.onToggleLocalDebug },
+                class: 'bhc-plugin-grid',
+                attrs: { 'data-tour': 'market-list' },
               },
-              [
-                h('span', '从本地仓读取货架'),
-                h('span', { class: { 'bhchat-switch': true, on: !!this.localDebug } }, [
-                  h('span', { class: 'bhchat-switch-core' }),
-                ]),
-              ],
+              catalogRows,
             ),
-            h('input', {
-              class: 'bhchat-input',
-              attrs: {
-                type: 'text',
-                placeholder: '本地插件仓绝对路径',
-                value: this.localRoot,
-              },
-              on: { input: this.onLocalRootInput },
-            }),
-            h('div', { class: 'bhchat-actions' }, [
-              h(
-                'button',
-                {
-                  class: 'bhchat-btn bhchat-btn-secondary',
-                  attrs: { type: 'button' },
-                  on: { click: this.onPickLocalRoot },
-                },
-                '选择目录',
-              ),
-              h(
-                'button',
-                {
-                  class: 'bhchat-btn bhchat-btn-secondary',
-                  attrs: { type: 'button', disabled: this.loadingCatalog ? 'disabled' : undefined },
-                  on: { click: this.onSaveLocalRoot },
-                },
-                '保存本地路径',
-              ),
-            ]),
-            h('input', {
-              ref: 'localRootInput',
-              class: 'bhchat-file-hidden',
-              attrs: {
-                type: 'file',
-                webkitdirectory: 'webkitdirectory',
-                directory: 'directory',
-                multiple: 'multiple',
-              },
-              on: { change: this.onLocalRootFolderChange },
-            }),
           );
         }
-        var installedView = [];
-        if (this.error) catalogView.push(h('p', { class: 'bhchat-warn' }, this.error));
-        var catalogStatusNode = this.renderStatus(h);
-        if (catalogStatusNode) catalogView.push(catalogStatusNode);
-        if (this.catalog.length) {
-          var allCompatSelected =
-            compatItems.length > 0 && catalogIds.length === compatItems.length;
-          catalogView.push(
-            h('div', { class: 'bhchat-actions' }, [
+
+        if (this.batchMode) {
+          children.push(
+            h('div', { class: 'bhc-batch-bar' }, [
               h(
-                'button',
-                {
-                  class: 'bhchat-btn bhchat-btn-secondary',
-                  attrs: {
-                    type: 'button',
-                    disabled: this.busy || !compatItems.length ? 'disabled' : undefined,
-                  },
-                  on: { click: this.onSelectAllCatalog },
-                },
-                allCompatSelected ? '取消全选' : '全选',
+                'span',
+                { class: 'bhc-batch-summary' },
+                '已勾选 ' + catalogIds.length + ' 个插件',
               ),
-              h(
-                'button',
-                {
-                  class: 'bhchat-btn bhchat-btn-primary',
-                  attrs: {
-                    type: 'button',
-                    disabled: this.busy || !catalogIds.length ? 'disabled' : undefined,
-                  },
-                  on: { click: this.onBatchInstall },
-                },
-                catalogIds.length ? '批量安装（' + catalogIds.length + '）' : '批量安装',
-              ),
-            ]),
-          );
-        }
-        var catalogRows = this.catalog.map(function (item) {
-          var local = installed[item.id];
-          var compat = self.isItemCompatible(item);
-          var checked = compat && !!self.catalogSelected[item.id];
-          var sub = sanitize(item.author, 40);
-          if (item.version) {
-            var dispVer = stripLeadingV(item.version);
-            sub = (sub ? sub + ' · ' : '') + (/^\d/.test(dispVer) ? 'v' + dispVer : dispVer);
-          }
-          if (local) {
-            sub += versionNewer(item.version, local.version) ? ' · 可更新' : ' · 已安装';
-          }
-          var textChildren = [
-            h('div', sanitize(item.name, 80)),
-            h('div', { class: 'bhchat-row-sub' }, sanitize(sub, 100)),
-          ];
-          if (item.desc) {
-            textChildren.push(h('div', { class: 'bhchat-row-desc' }, sanitize(item.desc, 100)));
-          }
-          if (!compat && item.minClientVersion) {
-            textChildren.push(
-              h(
-                'div',
-                { class: 'bhchat-row-incompat' },
-                '需要黑盒语音 v' + sanitize(stripLeadingV(item.minClientVersion), 32) + ' 及以上',
-              ),
-            );
-          }
-          return h(
-            'div',
-            {
-              class: { row: true, 'bhchat-row-click': compat, 'bhchat-row-disabled': !compat },
-              on: compat
-                ? {
-                    click: function () {
-                      self.onToggleCatalog(item.id);
+              h('div', { class: 'bhc-batch-actions' }, [
+                h(
+                  'button',
+                  {
+                    class: 'btn btn-sm btn-secondary',
+                    attrs: {
+                      type: 'button',
+                      disabled: this.busy || !compatItems.length ? 'disabled' : undefined,
                     },
-                  }
-                : {},
-            },
-            [
-              hCheck(h, checked, !compat),
-              h('div', { class: 'bhchat-row-text' }, textChildren),
-              h(
-                'button',
-                {
-                  class: {
-                    'bhchat-btn': true,
-                    'bhchat-btn-secondary': true,
-                    'is-disabled': !compat,
+                    on: { click: this.onSelectAllCatalog },
                   },
-                  attrs: {
-                    type: 'button',
-                    disabled: !compat ? 'disabled' : undefined,
-                  },
-                  on: {
-                    click: function (e) {
-                      self.stopBubble(e);
-                      if (!compat) return;
-                      self.onInstallRemote(item);
+                  allCompatSelected ? '取消全选' : '全选兼容项',
+                ),
+                h(
+                  'button',
+                  {
+                    class: 'btn btn-sm btn-primary',
+                    attrs: {
+                      type: 'button',
+                      'data-tour': 'batch-install-btn',
+                      disabled: this.busy || !catalogIds.length ? 'disabled' : undefined,
                     },
+                    on: { click: this.onBatchInstall },
                   },
-                },
-                !compat
-                  ? '版本过低'
-                  : local
-                    ? versionNewer(item.version, local.version)
-                      ? '更新'
-                      : '重装'
-                    : '安装',
-              ),
-            ],
-          );
-        });
-        catalogView.push(
-          h('div', { class: 'bhchat-list bhchat-plugin-list no-reset-scrollbar' }, catalogRows),
-        );
-        var localInstallView = [
-          h('div', { class: 'cell-title' }, '本地安装'),
-          h('div', { class: 'bhchat-actions' }, [
-            h(
-              'button',
-              {
-                class: 'bhchat-btn bhchat-btn-secondary',
-                attrs: { type: 'button' },
-                on: { click: this.onPickZip },
-              },
-              '选择 zip',
-            ),
-            h(
-              'button',
-              {
-                class: 'bhchat-btn bhchat-btn-secondary',
-                attrs: { type: 'button' },
-                on: { click: this.onPickFolder },
-              },
-              '选择文件夹',
-            ),
-          ]),
-        ];
-        localInstallView.push(
-          h('input', {
-            ref: 'zipInput',
-            class: 'bhchat-file-hidden',
-            attrs: { type: 'file', accept: '.zip,application/zip' },
-            on: { change: this.onZipChange },
-          }),
-        );
-        localInstallView.push(
-          h('input', {
-            ref: 'folderInput',
-            class: 'bhchat-file-hidden',
-            attrs: {
-              type: 'file',
-              webkitdirectory: 'webkitdirectory',
-              directory: 'directory',
-              multiple: 'multiple',
-            },
-            on: { change: this.onFolderChange },
-          }),
-        );
-        if (this.error) installedView.push(h('p', { class: 'bhchat-warn' }, this.error));
-        var installedStatusNode = this.renderStatus(h);
-        if (installedStatusNode) installedView.push(installedStatusNode);
-        installedView.push(h('div', { class: 'cell-title' }, '用户插件'));
-        if (this.userPlugins.length) {
-          installedView.push(
-            h('div', { class: 'bhchat-actions' }, [
-              h(
-                'button',
-                {
-                  class: 'bhchat-btn bhchat-btn-secondary',
-                  attrs: { type: 'button' },
-                  on: { click: this.onSelectAllUser },
-                },
-                userSelected.length === this.userPlugins.length ? '取消全选' : '全选',
-              ),
-              h(
-                'button',
-                {
-                  class: 'bhchat-btn bhchat-btn-danger',
-                  attrs: { type: 'button', disabled: !userSelected.length ? 'disabled' : undefined },
-                  on: { click: this.onBatchDelete },
-                },
-                userSelected.length ? '批量删除（' + userSelected.length + '）' : '批量删除',
-              ),
-            ]),
-          );
-        }
-        var userRows = this.userPlugins.map(function (plugin) {
-          var checked = !!self.userSelected[plugin.id];
-          return h(
-            'div',
-            {
-              class: 'row bhchat-row-click',
-              on: {
-                click: function () {
-                  self.onToggleUser(plugin.id);
-                },
-              },
-            },
-            [
-              hCheck(h, checked, false),
-              h('div', { class: 'bhchat-row-text' }, [
-                h('div', sanitize(plugin.name, 80)),
-                h('div', { class: 'bhchat-row-sub' }, sanitize(plugin.id + ' · v' + plugin.version, 80)),
+                  '批量安装 (' + catalogIds.length + ')',
+                ),
               ]),
-              h(
-                'button',
-                {
-                  class: 'bhchat-btn bhchat-btn-danger',
-                  attrs: { type: 'button' },
-                  on: {
-                    click: function (e) {
-                      self.stopBubble(e);
-                      self.onUninstall(plugin);
-                    },
-                  },
-                },
-                '卸载',
-              ),
-            ],
+            ]),
           );
-        });
-        installedView.push(
-          h(
-            'div',
-            { class: 'bhchat-list bhchat-plugin-list no-reset-scrollbar' },
-            userRows.length ? userRows : [h('p', { class: 'bhchat-hint' }, '还没有安装的用户插件。')],
-          ),
-        );
-        var restartView = h('div', { class: 'bhchat-actions' }, [
-          h(
-            'button',
-            {
-              class: 'bhchat-btn bhchat-btn-danger',
-              attrs: { type: 'button' },
-              on: { click: this.onRestart },
-            },
-            '立即重启客户端',
-          ),
-        ]);
-        children.push.apply(
-          children,
-          this.activeTab === 'installed' ? installedView.concat(localInstallView, restartView) : catalogView,
-        );
+        }
+
         var dialogNode = this.renderDialog(h);
         if (dialogNode) children.push(dialogNode);
-        return h('div', children);
+        return h('div', { class: 'bhc-market-root' }, children);
       },
     };
   }
@@ -1403,77 +1442,19 @@
   function attachDialogRender(component) {
     component.methods.renderDialog = function (h) {
       var dialog = this.dialog;
-      if (!dialog) return null;
-      if (dialog.mode === 'restart') {
-        var afterInstall = !!dialog.afterInstall;
-        var installed = (dialog.names || [])
-          .map(function (id) {
-            return sanitize(id, 64);
-          })
-          .filter(Boolean);
-        var restartDesc = afterInstall
-          ? (installed.length ? '已安装 ' + installed.join('、') + '，' : '插件已安装，') +
-            '重启后才会生效。是否立即重启黑盒语音？通话会先断开，重启后会尽量回到原来的页面和语音频道。'
-          : '将立即重启黑盒语音。通话会先断开，重启后会尽量回到原来的页面和语音频道。';
-        return h(
-          'div',
-          { class: 'bhchat-dialog-mask', on: { click: this.onDialogMaskClick } },
-          [
-            h(
-              'div',
-              { class: 'bhchat-dialog', on: { click: this.stopBubble } },
-              [
-                h(
-                  'div',
-                  { class: 'bhchat-dialog-title' },
-                  afterInstall ? '是否立即重启黑盒语音' : '确认重启客户端',
-                ),
-                h('div', { class: 'bhchat-dialog-body' }, [
-                  h('div', { class: 'bhchat-dialog-desc' }, restartDesc),
-                ]),
-                h('div', { class: 'bhchat-dialog-actions' }, [
-                  h(
-                    'button',
-                    {
-                      class: { 'bhchat-btn': true, 'bhchat-btn-danger': true },
-                      attrs: { type: 'button' },
-                      on: { click: this.onConfirmRestart },
-                    },
-                    afterInstall ? '立即重启' : '确认重启',
-                  ),
-                  h(
-                    'button',
-                    {
-                      class: 'bhchat-btn bhchat-btn-secondary',
-                      attrs: { type: 'button' },
-                      on: { click: this.onCancelDialog },
-                    },
-                    afterInstall ? '稍后' : '取消',
-                  ),
-                ]),
-              ],
-            ),
-          ],
-        );
-      }
+      if (!dialog || dialog.mode !== 'install') return null;
       if (!dialog.items || !dialog.items.length) return null;
-      var isInstall = dialog.mode === 'install';
       var items = dialog.items;
       var single = items.length === 1;
       var preview = single ? items[0].preview : null;
       var manifest = preview && preview.manifest;
-      var plugin = single ? items[0].plugin : null;
-      var title = isInstall
-        ? single
-          ? preview && preview.upgrade
-            ? '确认升级插件'
-            : '确认安装插件'
-          : '确认批量安装（' + items.length + '）'
-        : single
-          ? '确认删除插件'
-          : '确认批量删除（' + items.length + '）';
+      var title = single
+        ? preview && preview.upgrade
+          ? '确认升级插件'
+          : '确认安装插件'
+        : '确认批量安装（' + items.length + '）';
       var body = [];
-      if (isInstall && single && manifest) {
+      if (single && manifest) {
         body.push(
           h('div', { class: 'bhchat-dialog-row' }, [
             h('span', { class: 'bhchat-dialog-label' }, '名称'),
@@ -1499,9 +1480,9 @@
           ]),
         );
         body.push(
-          h('div', { class: 'bhchat-dialog-desc' }, sanitize(manifest.desc, 100) || '（无描述）'),
+          h('div', { class: 'bhchat-dialog-desc' }, sanitize(manifest.desc, 140) || '（无描述）'),
         );
-      } else if (isInstall) {
+      } else {
         items.forEach(function (item) {
           var man = item.preview && item.preview.manifest;
           if (!man) return;
@@ -1514,37 +1495,11 @@
           if (item.preview.upgrade) line += ' · 升级';
           body.push(h('div', { class: 'bhchat-dialog-item' }, line));
         });
-      } else if (single && plugin) {
-        body.push(
-          h('div', { class: 'bhchat-dialog-row' }, [
-            h('span', { class: 'bhchat-dialog-label' }, '名称'),
-            h('span', { class: 'bhchat-dialog-value' }, sanitize(plugin.name, 80)),
-          ]),
-        );
-        body.push(
-          h('div', { class: 'bhchat-dialog-row' }, [
-            h('span', { class: 'bhchat-dialog-label' }, 'ID'),
-            h('span', { class: 'bhchat-dialog-value' }, sanitize(plugin.id, 64)),
-          ]),
-        );
-        body.push(h('div', { class: 'bhchat-dialog-desc' }, '删除后需重启客户端才会从运行中卸下。'));
-      } else {
-        items.forEach(function (item) {
-          var p = item.plugin;
-          if (!p) return;
-          body.push(
-            h('div', { class: 'bhchat-dialog-item' }, sanitize(p.name, 80) + ' · ' + sanitize(p.id, 64)),
-          );
-        });
       }
-      var confirmLabel = isInstall
-        ? single
-          ? preview && preview.upgrade
-            ? '确认升级'
-            : '确认安装'
-          : '确认安装'
-        : '确认删除';
-      if (this.busy && isInstall) {
+      if (this.error) {
+        body.push(h('p', { class: 'bhchat-warn' }, this.error));
+      }
+      if (this.busy) {
         var progressBar = this.renderProgress(h);
         body.push(
           h('div', { class: 'bhchat-dialog-progress' }, [
@@ -1560,8 +1515,13 @@
           ]),
         );
       }
+      var confirmLabel = single
+        ? preview && preview.upgrade
+          ? '确认升级'
+          : '确认安装'
+        : '确认安装';
       var busyLabel =
-        this.busy && isInstall && this.progress
+        this.busy && this.progress
           ? '安装中 ' + this.progress.current + '/' + this.progress.total
           : '处理中…';
       return h(
@@ -1578,13 +1538,9 @@
                 h(
                   'button',
                   {
-                    class: {
-                      'bhchat-btn': true,
-                      'bhchat-btn-primary': isInstall,
-                      'bhchat-btn-danger': !isInstall,
-                    },
+                    class: 'bhchat-btn bhchat-btn-primary',
                     attrs: { type: 'button', disabled: this.busy ? 'disabled' : undefined },
-                    on: { click: isInstall ? this.onConfirmInstall : this.onConfirmUninstall },
+                    on: { click: this.onConfirmInstall },
                   },
                   this.busy ? busyLabel : confirmLabel,
                 ),
@@ -1610,26 +1566,83 @@
     if (!window.BHChat || !window.BHChat.injectCSS) return;
     window.BHChat.injectCSS(
       [
-        '.betterheyboxchat-setting-block .bhchat-input{width:100%;margin:8px 0;padding:6px 8px;border:1px solid var(--opacity-2,rgba(255,255,255,.18));border-radius:6px;background:var(--fill-input,#1f2225);color:var(--text-1,#fff);box-sizing:border-box}',
-        '.betterheyboxchat-setting-block .bhchat-market-tabs{display:flex;gap:20px;margin:0 0 18px;border-bottom:1px solid var(--opacity-2,rgba(255,255,255,.12))}',
-        '.betterheyboxchat-setting-block .bhchat-market-tab{position:relative;padding:0 0 10px;border:0;background:transparent;color:var(--text-2,#b7bac2);font-size:14px;font-weight:700;cursor:pointer}',
-        '.betterheyboxchat-setting-block .bhchat-market-tab.active{color:var(--text-1,#fff)}',
-        '.betterheyboxchat-setting-block .bhchat-market-tab.active:after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;border-radius:1px;background:var(--brand-fill,#2d7d46)}',
-        '.betterheyboxchat-setting-block .bhchat-market-section-title{display:flex;align-items:center;justify-content:space-between;margin-top:18px}',
-        '.betterheyboxchat-setting-block .bhchat-market-section-title .cell-title{margin:0}',
-        '.betterheyboxchat-setting-block .bhchat-debug-toggle{padding:4px 8px;font-size:12px}',
-        '.betterheyboxchat-setting-block .bhchat-debug-hint{margin:4px 0 8px;color:var(--text-3,#9da2aa);font-size:12px;line-height:18px}',
-        '.betterheyboxchat-setting-block .bhchat-market-tabs + .cell-title{margin-top:0}',
-        'html[theme=light] .betterheyboxchat-setting-block .bhchat-market-tabs,body[theme=light] .betterheyboxchat-setting-block .bhchat-market-tabs{border-bottom-color:var(--opacity-2,#00000014)}',
-        'html[theme=light] .betterheyboxchat-setting-block .bhchat-market-tab,body[theme=light] .betterheyboxchat-setting-block .bhchat-market-tab{color:var(--text-2,#5d626a)}',
-        'html[theme=light] .betterheyboxchat-setting-block .bhchat-market-tab.active,body[theme=light] .betterheyboxchat-setting-block .bhchat-market-tab.active{color:var(--text-1,#000)}',
-        'html[theme=light] .betterheyboxchat-setting-block .bhchat-input,body[theme=light] .betterheyboxchat-setting-block .bhchat-input{background:var(--fill-input,#e4e6eb);color:var(--text-1,#000);border-color:var(--opacity-2,#00000014)}',
-        '.betterheyboxchat-setting-block .bhchat-check{width:16px;height:16px;margin-right:10px;flex-shrink:0;box-sizing:border-box;border-radius:4px;border:1.5px solid var(--text-3,#8b8d94);background:transparent}',
-        '.betterheyboxchat-setting-block .bhchat-check.is-disabled{opacity:.35;cursor:not-allowed}',
-        '.betterheyboxchat-setting-block .bhchat-check.on{background:var(--brand-fill,#2d7d46);border-color:var(--brand-fill,#2d7d46);box-shadow:inset 0 0 0 2px var(--fill-1,#36393e)}',
-        'html[theme=light] .betterheyboxchat-setting-block .bhchat-check.on,body[theme=light] .betterheyboxchat-setting-block .bhchat-check.on{box-shadow:inset 0 0 0 2px var(--fill-1,#fff)}',
-        '.betterheyboxchat-setting-block .bhchat-row-disabled{opacity:.65}',
-        '.betterheyboxchat-setting-block .bhchat-row-incompat{font-size:12px;line-height:18px;color:var(--f-error-text,#f64e54)}',
+        '.betterheyboxchat-setting-block .bhc-market-root{position:relative}',
+        '.betterheyboxchat-setting-block .bhc-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px}',
+        '.betterheyboxchat-setting-block .bhc-toolbar-left{display:flex;align-items:center;gap:8px;flex:1;min-width:220px;flex-wrap:wrap}',
+        '.betterheyboxchat-setting-block .bhc-toolbar-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+        '.betterheyboxchat-setting-block .bhc-input{height:33px;padding:0 11px;border-radius:7px;border:1px solid var(--border-2,var(--opacity-2,rgba(255,255,255,.14)));background:var(--fill-input,#1e1f22);color:var(--text-1,#f2f3f5);font-family:inherit;font-size:13px;outline:none;box-sizing:border-box;transition:border-color .15s}',
+        '.betterheyboxchat-setting-block .bhc-input:focus{border-color:var(--brand-text,#7dd95e)}',
+        '.betterheyboxchat-setting-block .bhc-search{width:220px;max-width:100%}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-input,body[theme=light] .betterheyboxchat-setting-block .bhc-input{background:var(--fill-input,#ebedef);color:var(--text-1,#1e2124);border-color:var(--border-2,var(--opacity-2,rgba(0,0,0,.13)))}',
+        '.betterheyboxchat-setting-block .bhc-filter-pills{display:inline-flex;background:var(--fill-2,#232428);padding:3px;border-radius:7px;border:1px solid var(--border-1,var(--opacity-1,rgba(255,255,255,.08)));gap:2px}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-filter-pills,body[theme=light] .betterheyboxchat-setting-block .bhc-filter-pills{background:var(--fill-2,#f2f3f5);border-color:var(--border-1,var(--opacity-1,rgba(0,0,0,.07)))}',
+        '.betterheyboxchat-setting-block .bhc-filter-pill{border:none;background:transparent;color:var(--text-2,#b5bac1);font-family:inherit;font-size:12px;font-weight:600;padding:4px 10px;border-radius:5px;cursor:pointer}',
+        '.betterheyboxchat-setting-block .bhc-filter-pill.active{background:var(--fill-card,#313338);color:var(--text-1,#f2f3f5);box-shadow:0 1px 2px rgba(0,0,0,.12)}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-filter-pill,body[theme=light] .betterheyboxchat-setting-block .bhc-filter-pill{color:var(--text-2,#4e5058)}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-filter-pill.active,body[theme=light] .betterheyboxchat-setting-block .bhc-filter-pill.active{background:var(--fill-card,#fff);color:var(--text-1,#1e2124)}',
+        '.betterheyboxchat-setting-block .btn{appearance:none;-webkit-appearance:none;border:none;border-radius:6px;height:32px;padding:0 13px;font-family:inherit;font-size:12.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;transition:filter .14s,background .14s,opacity .14s;user-select:none;white-space:nowrap}',
+        '.betterheyboxchat-setting-block .btn:hover:not(:disabled){filter:brightness(1.08)}',
+        '.betterheyboxchat-setting-block .btn:disabled{opacity:.45;cursor:not-allowed}',
+        '.betterheyboxchat-setting-block .btn-sm{height:28px;padding:0 10px;font-size:12px}',
+        '.betterheyboxchat-setting-block .btn-primary{background:var(--brand-fill,#248046);color:#fff}',
+        '.betterheyboxchat-setting-block .btn-secondary{background:var(--fill-button,#43464d);color:var(--text-1,#f2f3f5)}',
+        'html[theme=light] .betterheyboxchat-setting-block .btn-secondary,body[theme=light] .betterheyboxchat-setting-block .btn-secondary{background:var(--fill-button,#e3e5e8);color:var(--text-1,#1e2124)}',
+        '.betterheyboxchat-setting-block .btn-ghost{background:transparent;color:var(--text-2,#b5bac1);border:1px solid var(--border-2,var(--opacity-2,rgba(255,255,255,.14)))}',
+        'html[theme=light] .betterheyboxchat-setting-block .btn-ghost,body[theme=light] .betterheyboxchat-setting-block .btn-ghost{color:var(--text-2,#4e5058);border-color:var(--border-2,var(--opacity-2,rgba(0,0,0,.13)))}',
+        '.betterheyboxchat-setting-block .bhc-drawer{margin-bottom:14px;padding:14px 16px;border-radius:10px;background:var(--fill-2,#232428);border:1px solid var(--border-2,var(--opacity-2,rgba(255,255,255,.14)));display:flex;flex-direction:column;gap:12px}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-drawer,body[theme=light] .betterheyboxchat-setting-block .bhc-drawer{background:var(--fill-2,#f2f3f5);border-color:var(--border-2,var(--opacity-2,rgba(0,0,0,.13)))}',
+        '.betterheyboxchat-setting-block .bhc-drawer-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}',
+        '.betterheyboxchat-setting-block .bhc-drawer-divider{padding-top:10px;border-top:1px solid var(--border-1,var(--opacity-1,rgba(255,255,255,.08)))}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-drawer-divider,body[theme=light] .betterheyboxchat-setting-block .bhc-drawer-divider{border-top-color:var(--border-1,var(--opacity-1,rgba(0,0,0,.07)))}',
+        '.betterheyboxchat-setting-block .bhc-drawer-controls{display:flex;gap:8px;align-items:center;flex:1;max-width:420px}',
+        '.betterheyboxchat-setting-block .bhc-drawer-input{flex:1;min-width:180px}',
+        '.betterheyboxchat-setting-block .bhc-drawer-label{font-size:13px;font-weight:700;color:var(--text-1,#f2f3f5)}',
+        '.betterheyboxchat-setting-block .bhc-drawer-sub{font-size:12px;color:var(--text-3,#80848e);margin-top:2px}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-drawer-label,body[theme=light] .betterheyboxchat-setting-block .bhc-drawer-label{color:var(--text-1,#1e2124)}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-drawer-sub,body[theme=light] .betterheyboxchat-setting-block .bhc-drawer-sub{color:var(--text-3,#6d717a)}',
+        '.betterheyboxchat-setting-block .bhc-switch{width:34px;height:20px;border-radius:999px;background:var(--fill-button,#43464d);position:relative;cursor:pointer;flex-shrink:0;transition:background .18s;border:none;padding:0}',
+        '.betterheyboxchat-setting-block .bhc-switch::after{content:"";position:absolute;width:14px;height:14px;border-radius:50%;top:3px;left:3px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.28);transition:transform .18s}',
+        '.betterheyboxchat-setting-block .bhc-switch.on{background:var(--brand-fill,#248046)}',
+        '.betterheyboxchat-setting-block .bhc-switch.on::after{transform:translateX(14px)}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-switch,body[theme=light] .betterheyboxchat-setting-block .bhc-switch{background:var(--fill-button,#d1d5db)}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-switch.on,body[theme=light] .betterheyboxchat-setting-block .bhc-switch.on{background:var(--brand-fill,#248046)}',
+        '.betterheyboxchat-setting-block .bhc-plugin-grid{display:flex;flex-direction:column;gap:8px}',
+        '.betterheyboxchat-setting-block .bhc-plugin-card{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:13px 15px;border-radius:10px;background:var(--fill-card,#313338);border:1px solid var(--border-1,var(--opacity-1,rgba(255,255,255,.08)));transition:border-color .15s,background .15s}',
+        '.betterheyboxchat-setting-block .bhc-plugin-card:hover{background:var(--fill-card-hover,#383a40);border-color:var(--border-2,var(--opacity-2,rgba(255,255,255,.14)))}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-plugin-card,body[theme=light] .betterheyboxchat-setting-block .bhc-plugin-card{background:var(--fill-card,#f7f8fa);border-color:var(--border-1,var(--opacity-1,rgba(0,0,0,.07)))}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-plugin-card:hover,body[theme=light] .betterheyboxchat-setting-block .bhc-plugin-card:hover{background:var(--fill-card-hover,#eef0f3);border-color:var(--border-2,var(--opacity-2,rgba(0,0,0,.13)))}',
+        '.betterheyboxchat-setting-block .bhc-plugin-card.is-disabled-card{opacity:.72}',
+        '.betterheyboxchat-setting-block .bhc-plugin-card.is-selectable{cursor:pointer}',
+        '.betterheyboxchat-setting-block .bhc-plugin-card.is-selected{border-color:var(--brand-text,#7dd95e);background:var(--fill-select,rgba(125,217,94,.14))}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-plugin-card.is-selected,body[theme=light] .betterheyboxchat-setting-block .bhc-plugin-card.is-selected{border-color:var(--brand-text,#1c7c3e);background:var(--fill-select,rgba(36,128,70,.1))}',
+        '.betterheyboxchat-setting-block .bhc-plugin-main{min-width:0;flex:1;display:flex;flex-direction:column;gap:4px}',
+        '.betterheyboxchat-setting-block .bhc-plugin-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+        '.betterheyboxchat-setting-block .bhc-plugin-name{font-size:14.5px;font-weight:700;color:var(--text-1,#f2f3f5)}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-plugin-name,body[theme=light] .betterheyboxchat-setting-block .bhc-plugin-name{color:var(--text-1,#1e2124)}',
+        '.betterheyboxchat-setting-block .bhc-plugin-ver{font-size:11.5px;color:var(--text-3,#80848e);font-weight:600}',
+        '.betterheyboxchat-setting-block .bhc-status-tag{padding:1px 7px;border-radius:999px;font-size:11px;font-weight:700}',
+        '.betterheyboxchat-setting-block .bhc-status-tag.running{background:rgba(36,128,70,.18);color:var(--brand-text,#7dd95e)}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-status-tag.running,body[theme=light] .betterheyboxchat-setting-block .bhc-status-tag.running{color:var(--brand-text,#1c7c3e)}',
+        '.betterheyboxchat-setting-block .bhc-status-tag.pending{background:var(--warn-fill,rgba(240,178,50,.14));color:var(--warn-text,#f0b232)}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-status-tag.pending,body[theme=light] .betterheyboxchat-setting-block .bhc-status-tag.pending{color:var(--warn-text,#b26a00)}',
+        '.betterheyboxchat-setting-block .bhc-status-tag.update{background:rgba(59,130,246,.18);color:#60a5fa}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-status-tag.update,body[theme=light] .betterheyboxchat-setting-block .bhc-status-tag.update{color:#2563eb}',
+        '.betterheyboxchat-setting-block .bhc-status-tag.danger{background:var(--danger-soft,rgba(218,55,60,.14));color:var(--danger-text,#fa777c)}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-status-tag.danger,body[theme=light] .betterheyboxchat-setting-block .bhc-status-tag.danger{color:var(--danger-text,#c62828)}',
+        '.betterheyboxchat-setting-block .bhc-plugin-desc{font-size:12.5px;line-height:1.45;color:var(--text-2,#b5bac1);word-break:break-word}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-plugin-desc,body[theme=light] .betterheyboxchat-setting-block .bhc-plugin-desc{color:var(--text-2,#4e5058)}',
+        '.betterheyboxchat-setting-block .bhc-plugin-meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--text-3,#80848e)}',
+        '.betterheyboxchat-setting-block .bhc-plugin-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}',
+        '.betterheyboxchat-setting-block .bhc-checkbox{width:17px;height:17px;border-radius:5px;border:1.5px solid var(--text-3,#80848e);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;font-size:11px;font-weight:700;color:#fff;transition:all .12s}',
+        '.betterheyboxchat-setting-block .bhc-checkbox.checked{background:var(--brand-fill,#248046);border-color:var(--brand-fill,#248046)}',
+        '.betterheyboxchat-setting-block .bhc-checkbox.is-disabled{opacity:.35;cursor:not-allowed}',
+        '.betterheyboxchat-setting-block .bhc-batch-bar{position:sticky;bottom:0;margin-top:12px;padding:10px 14px;border-radius:10px;background:var(--fill-2,#232428);border:1px solid var(--brand-text,#7dd95e);display:flex;align-items:center;justify-content:space-between;gap:12px;box-shadow:0 8px 24px rgba(0,0,0,.28);z-index:10}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-batch-bar,body[theme=light] .betterheyboxchat-setting-block .bhc-batch-bar{background:var(--fill-2,#f2f3f5);border-color:var(--brand-text,#1c7c3e)}',
+        '.betterheyboxchat-setting-block .bhc-batch-summary{font-size:13px;font-weight:700;color:var(--text-1,#f2f3f5)}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-batch-summary,body[theme=light] .betterheyboxchat-setting-block .bhc-batch-summary{color:var(--text-1,#1e2124)}',
+        '.betterheyboxchat-setting-block .bhc-batch-actions{display:flex;gap:8px;align-items:center}',
+        '.betterheyboxchat-setting-block .empty-state{text-align:center;padding:40px 20px;color:var(--text-3,#80848e);font-size:13px;border-radius:10px;border:1px dashed var(--border-2,var(--opacity-2,rgba(255,255,255,.14)))}',
+        'html[theme=light] .betterheyboxchat-setting-block .empty-state,body[theme=light] .betterheyboxchat-setting-block .empty-state{border-color:var(--border-2,var(--opacity-2,rgba(0,0,0,.13)))}',
         '.bhchat-dialog-mask{position:fixed;inset:0;z-index:12000;display:flex;align-items:center;justify-content:center;background:var(--opacity-s5,rgba(0,0,0,.7))}',
         '.bhchat-dialog{width:min(420px,calc(100vw - 48px));max-height:min(70vh,520px);overflow:auto;padding:20px 20px 16px;border-radius:12px;background:var(--fill-1,#36393e);color:var(--text-1,#fff);box-shadow:0 12px 40px rgba(0,0,0,.4)}',
         'html[theme=light] .bhchat-dialog,body[theme=light] .bhchat-dialog{background:var(--fill-1,#fff);color:var(--text-1,#000);box-shadow:0 12px 40px rgba(0,0,0,.18)}',
@@ -1664,11 +1677,47 @@
     );
   }
 
+  function prefetchCatalog() {
+    var api = pluginsApi();
+    if (!api.fetchRegistry || !window.BHChat) return;
+    loadSettings()
+      .then(function (settings) {
+        return Promise.resolve(
+          api.fetchRegistry({
+            mirror: settings.mirror || DEFAULT_MIRROR,
+            localDebug: !!settings.localDebug,
+            localRoot: settings.localDebug ? settings.localRoot : '',
+          }),
+        ).then(function (result) {
+          if (!result || !result.ok || !Array.isArray(result.plugins)) return;
+          var snapshot = result.plugins.slice();
+          window.BHChat._marketplaceCatalog = snapshot;
+          if (typeof window.BHChat.emit === 'function') {
+            window.BHChat.emit('marketplace-catalog', {
+              catalog: snapshot,
+              settings: settings,
+            });
+          }
+        });
+      })
+      .catch(function () {});
+  }
+
   function activate() {
     injectMarketplaceStyle();
     if (!window.BHChat || !window.BHChat.registerPanel) return;
     if (window.BHChat.on) {
+      window.BHChat.on('onboard-set-batch-mode', function (on) {
+        var next = !!on;
+        if (marketplaceVm && marketplaceVm.setBatchMode) {
+          pendingBatchMode = null;
+          marketplaceVm.setBatchMode(next);
+        } else {
+          pendingBatchMode = next;
+        }
+      });
       window.BHChat.on('onboard-select-catalog', function (ids) {
+        var list = Array.isArray(ids) ? ids.slice() : [];
         if (
           marketplaceVm &&
           marketplaceVm.applyOnboardSelect &&
@@ -1677,9 +1726,35 @@
           !marketplaceVm.loadingCatalog
         ) {
           pendingOnboardIds = null;
-          marketplaceVm.applyOnboardSelect(ids);
+          marketplaceVm.applyOnboardSelect(list);
         } else {
-          pendingOnboardIds = ids || null;
+          pendingOnboardIds = list;
+          pendingBatchMode = true;
+          if (marketplaceVm && marketplaceVm.setBatchMode) {
+            marketplaceVm.setBatchMode(true);
+          }
+        }
+      });
+      window.BHChat.on('marketplace-upgrade', function (payload) {
+        var rawIds =
+          payload && Array.isArray(payload.ids)
+            ? payload.ids
+            : Array.isArray(payload)
+              ? payload
+              : [];
+        var ids = rawIds.filter(Boolean);
+        if (!ids.length) return;
+        if (
+          marketplaceVm &&
+          marketplaceVm.handleUpgradeRequest &&
+          marketplaceVm.catalog &&
+          marketplaceVm.catalog.length &&
+          !marketplaceVm.loadingCatalog
+        ) {
+          pendingUpgradeIds = null;
+          marketplaceVm.handleUpgradeRequest(ids);
+        } else {
+          pendingUpgradeIds = ids;
         }
       });
     }
@@ -1688,6 +1763,7 @@
       title: '插件市场',
       component: attachDialogRender(buildPanelComponent()),
     });
+    prefetchCatalog();
   }
 
   if (window.BHChat) {

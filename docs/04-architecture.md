@@ -56,12 +56,12 @@ flowchart TB
 
 | 文件 | 职责 |
 | --- | --- |
-| `webpack-hook.js` | hook `webpackChunkheybox_chat.push`；注入设置侧栏；已安装插件列表按 `panel.id === plugin.id` 挂「设置」，钻取渲染对应 panel；官方 `force_update` 弹窗补回「取消」 |
-| `runtime.js` | 稳定 `window.BHChat`（Vue/Vuex、事件、存储、启停、自更新 `update`、补丁完整性 `patch`、性能面 `perf`、插件管理 `plugins` / `refreshUserPlugins`、重启） |
+| `webpack-hook.js` | hook `webpackChunkheybox_chat.push`；注入设置侧栏与三页签外壳（已安装插件 / 插件市场 / 常规与更新）、全局待重启横幅与子面板面包屑；官方 `force_update` 弹窗补回「取消」 |
+| `runtime.js` | 稳定 `window.BHChat`（Vue/Vuex、事件、存储、启停、`getPendingRestartDetails`、自更新 `update`、补丁完整性 `patch`、性能面 `perf`、插件管理 `plugins` / `refreshUserPlugins`、重启） |
 | `loader.js` | 读 `bhchat.plugins.enabled`，跳过禁用插件，再 `_ready()` |
 | `lib/storage.js` | `electronAPI` 优先，回退 `localStorage` |
 | `lib/session-restore.js` | 持续快照并挂 `BHChat.session`；installer 安装 / 重装 / 自更新或 `BHChat.restart()` 打标记后，启动时走官方 `$jump` 恢复页面和语音 |
-| `lib/onboard.js` | 新手教程 |
+| `lib/onboard.js` | 6 步持久化挖空聚光灯新手教程 |
 | `lib/perf-policy.js` | 读 `{dataRoot}/perf-tune.json`；启动前加磁盘缓存上限；`EmptyWorkingSet` 只对主进程和渲染进程 |
 | `main-bridge.js` | F12 / Ctrl+Shift+I；禁止 Proxy 替换 `BrowserWindow` |
 | `preload-bridge.js` | DevTools 开关；**禁止**改 `ELECTRON_ENV` |

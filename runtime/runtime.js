@@ -19,6 +19,10 @@
   var lastClientUpdate = null;
   var plugins = {};
   var unloadedChanges = {};
+  var unloadedNames = {};
+  var unloadedReasons = {};
+  var unloadedVersions = {};
+  var newlyInstalled = {};
   var panels = [];
   var eventBus = {};
   var enabledOverrides = {};
@@ -255,14 +259,53 @@
     });
   }
 
+  function getPendingRestartDetails() {
+    var details = [];
+    var seen = {};
+    Object.keys(unloadedChanges).forEach(function (id) {
+      if (!unloadedChanges[id] || id === 'marketplace') return;
+      var plugin = plugins[id];
+      var reason = unloadedReasons[id] || (plugin ? 'upgrade' : 'uninstall');
+      var name = unloadedNames[id] || (plugin && plugin.name) || id;
+      var version = (plugin && plugin.version) || unloadedVersions[id] || '';
+      seen[id] = true;
+      details.push({
+        id: id,
+        name: name,
+        reason: reason,
+        version: version,
+      });
+    });
+    Object.keys(plugins).forEach(function (id) {
+      if (id === 'marketplace' || seen[id]) return;
+      var plugin = plugins[id];
+      if (!plugin) return;
+      if (newlyInstalled[id] && !plugin.loaded) {
+        seen[id] = true;
+        details.push({
+          id: id,
+          name: plugin.name || id,
+          reason: 'install',
+          version: plugin.version || '',
+        });
+        return;
+      }
+      var enabled = isPluginEnabled(id);
+      if (enabled !== !!plugin.loaded) {
+        seen[id] = true;
+        details.push({
+          id: id,
+          name: plugin.name || id,
+          reason: enabled ? 'enable' : 'disable',
+          version: plugin.version || '',
+        });
+      }
+    });
+    return details;
+  }
+
   function hasPendingRestart() {
-    if (Object.keys(unloadedChanges).length > 0) return true;
-    var ids = Object.keys(plugins);
-    for (var i = 0; i < ids.length; i++) {
-      var id = ids[i];
-      if (isPluginEnabled(id) !== !!plugins[id].loaded) return true;
-    }
-    return false;
+    return getPendingRestartDetails().length > 0;
   }
 
   function isPluginInstalled(id) {
@@ -328,10 +371,17 @@
 
   function unregisterPlugin(id) {
     if (!id || !plugins[id] || plugins[id].source === 'bundled') return false;
-    var wasLoaded = !!plugins[id].loaded;
+    var plugin = plugins[id];
+    var wasLoaded = !!plugin.loaded;
+    var pluginName = plugin.name || id;
+    var pluginVersion = plugin.version || '';
     delete plugins[id];
+    delete newlyInstalled[id];
     if (wasLoaded) {
       unloadedChanges[id] = true;
+      unloadedNames[id] = pluginName;
+      unloadedReasons[id] = 'uninstall';
+      unloadedVersions[id] = pluginVersion;
     }
     if (id === 'block-update') {
       syncBlockFlagsIfDisabled();
@@ -383,9 +433,17 @@
       if (existing) {
         if (existing.loaded && item.version && existing.version && item.version !== existing.version) {
           unloadedChanges[item.id] = true;
+          unloadedNames[item.id] = item.name || existing.name || item.id;
+          unloadedReasons[item.id] = 'upgrade';
+          unloadedVersions[item.id] = item.version;
         }
         registerPluginRecord(copy, existing.loaded);
       } else {
+        newlyInstalled[item.id] = true;
+        delete unloadedChanges[item.id];
+        delete unloadedNames[item.id];
+        delete unloadedReasons[item.id];
+        delete unloadedVersions[item.id];
         registerPluginRecord(copy, false);
       }
     }
@@ -801,6 +859,7 @@
     listPlugins: listPlugins,
     refreshUserPlugins: refreshUserPlugins,
     hasPendingRestart: hasPendingRestart,
+    getPendingRestartDetails: getPendingRestartDetails,
     isPluginEnabled: isPluginEnabled,
     setPluginEnabled: setPluginEnabled,
     restart: restart,

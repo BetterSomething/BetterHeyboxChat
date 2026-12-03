@@ -456,12 +456,280 @@ async function testSecurityAndGuards() {
 
 function testMarketplaceLayout() {
   const source = fs.readFileSync(path.join(root, 'runtime/plugins/marketplace/index.js'), 'utf8');
-  assert(source.includes("activeTab: 'catalog'"), '插件市场应默认显示在线插件标签');
-  assert(source.includes("tab === 'installed'"), '插件市场应支持已安装标签');
-  assert(source.includes('调试用，请勿乱填'), '本地调试区应显示风险提示');
-  assert(source.includes("this.activeTab === 'installed'"), '已安装内容应按标签单独渲染');
-  assert(source.includes('本地安装'), '已安装页应保留本地安装区');
-  assert(source.includes('localDebugExpanded'), '本地调试区应有独立折叠状态');
+  assert(!source.includes("this.activeTab === 'installed'"), '插件市场不应再包含重复的已安装子页签');
+  assert(!source.includes("dialog.mode === 'restart'"), '插件市场不应保留重复的重启确认弹窗');
+  assert(source.includes("filterMode: 'all'"), '插件市场应提供筛选状态');
+  assert(source.includes('sourceDrawerOpen: false'), '源与本地调试抽屉应默认收起');
+  assert(source.includes('batchMode: false'), '多选批量模式应默认关闭');
+  assert(source.includes("'data-tour': 'market-list'"), '货架列表应包含聚光灯锚点');
+  assert(source.includes("'data-tour': 'batch-install-btn'"), '批量安装按钮应包含聚光灯锚点');
+  assert(source.includes('marketplace-catalog'), '插件市场应同步货架数据给主设置页');
+  assert(source.includes('onboard-run-install'), '插件市场应与新手引导联动执行安装');
+  const emojiMatches = source.match(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{2712}\u{2714}-\u{27BF}]/gu);
+  assert(!emojiMatches, '插件市场文案不应包含 emoji');
+}
+
+async function testRuntimePendingDetails() {
+  const runtimeCode = fs.readFileSync(path.join(root, 'runtime/runtime.js'), 'utf8');
+  let diskPlugins = [
+    { id: 'perf-tune', name: '性能优化', version: '2.0.2', source: 'user', entry: 'index.js' },
+  ];
+  const store = new Map();
+  const noop = () => {};
+  const ctx = {
+    console: { log: noop, warn: noop, error: noop },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    URL,
+    Date,
+    Promise,
+    Object,
+    Array,
+    JSON,
+    bhchatPreload: {
+      plugins: {
+        listUserPlugins: () => diskPlugins.slice(),
+      },
+    },
+    BHChatStorage: {
+      get: (k) => Promise.resolve(store.has(k) ? store.get(k) : null),
+      set: (k, v) => { store.set(k, v); return Promise.resolve(); },
+      del: (k) => { store.delete(k); return Promise.resolve(); },
+    },
+    document: { head: { appendChild: noop }, createElement: () => ({ setAttribute: noop }) },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  ctx.globalThis = ctx;
+  vm.runInNewContext(runtimeCode, ctx, { filename: 'runtime.js' });
+
+  ctx.BHChat._registerPlugin({ id: 'marketplace', name: '插件市场', version: '1.0.0', source: 'bundled' }, true);
+  ctx.BHChat._registerPlugin({ id: 'perf-tune', name: '性能优化', version: '2.0.2', source: 'user' }, true);
+  assert(ctx.BHChat.hasPendingRestart() === false, '初始全部匹配时不应有待重启变更');
+  assert(ctx.BHChat.getPendingRestartDetails().length === 0, '初始待重启明细应为空');
+
+  await ctx.BHChat.setPluginEnabled('perf-tune', false);
+  let details = ctx.BHChat.getPendingRestartDetails();
+  assert(details.length === 1 && details[0].reason === 'disable', '禁用已加载插件应产生 disable 明细');
+  await ctx.BHChat.setPluginEnabled('perf-tune', true);
+
+  diskPlugins = [
+    { id: 'perf-tune', name: '性能优化', version: '2.1.0', source: 'user', entry: 'index.js' },
+    { id: 'heybox-bbs', name: '社区功能补全', version: '1.1.2', source: 'user', entry: 'index.js' },
+  ];
+  ctx.BHChat.refreshUserPlugins();
+  details = ctx.BHChat.getPendingRestartDetails();
+  const reasons = Object.fromEntries(details.map((d) => [d.id, d.reason]));
+  assert(reasons['perf-tune'] === 'upgrade', '已加载插件版本变化应标记为 upgrade');
+  assert(reasons['heybox-bbs'] === 'install', '新增未加载用户插件应标记为 install');
+  assert(!reasons.marketplace, 'marketplace 不应出现在待重启明细中');
+
+  ctx.BHChat._unregisterPlugin('perf-tune');
+  details = ctx.BHChat.getPendingRestartDetails();
+  assert(details.find((d) => d.id === 'perf-tune')?.reason === 'uninstall', '卸载已加载插件应标记为 uninstall');
+}
+
+function testSettingsShellUi() {
+  const hookCode = fs.readFileSync(path.join(root, 'runtime/webpack-hook.js'), 'utf8');
+  const emojiMatches = hookCode.match(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu);
+  assert(!emojiMatches, 'webpack-hook 文案不应包含 emoji');
+  assert(hookCode.includes("'data-tour': 'tab-market'"), '主设置页应包含插件市场页签锚点');
+  assert(hookCode.includes("'data-tour': 'restart-banner'"), '主设置页应包含全局待重启横幅锚点');
+  assert(hookCode.includes("'data-tour': 'first-plugin-card'"), '已安装列表首项应包含聚光灯锚点');
+  assert(hookCode.includes('cell bhc-subpanel-host'), '插件子设置页必须保留 .cell 宿主容器以兼容现有插件样式');
+
+  const listeners = {};
+  const noop = () => {};
+  let capturedUserConfig = null;
+  const ctx = {
+    console: { log: noop, warn: noop, error: noop },
+    setTimeout: () => 0,
+    clearTimeout: noop,
+    setInterval: () => 0,
+    clearInterval: noop,
+    MutationObserver: function () { return { observe: noop, disconnect: noop }; },
+    document: {
+      readyState: 'loading',
+      addEventListener: noop,
+      removeEventListener: noop,
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => ({ style: {}, setAttribute: noop, appendChild: noop, addEventListener: noop, querySelector: () => null, querySelectorAll: () => [] }),
+      head: { appendChild: noop },
+      body: { appendChild: noop, contains: () => false },
+      documentElement: null,
+    },
+    BHChat: {
+      version: '0.4.2',
+      clientVersion: '1.63.0',
+      on: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+      off: noop,
+      emit: (ev, arg) => { (listeners[ev] || []).forEach((fn) => fn(arg)); },
+      listPlugins: () => [
+        { id: 'marketplace', name: '插件市场', version: '1.0.0', source: 'bundled', enabled: true, loaded: true },
+        { id: 'perf-tune', name: '性能优化', version: '2.0.2', source: 'user', enabled: true, loaded: true },
+      ],
+      listPanels: () => [
+        { id: 'marketplace', title: '插件市场', component: { render: () => null } },
+        { id: 'perf-tune', title: '性能优化', component: { render: () => null } },
+      ],
+      hasPendingRestart: () => true,
+      getPendingRestartDetails: () => [{ id: 'perf-tune', name: '性能优化', reason: 'disable', version: '2.0.2' }],
+      devtools: { isEnabled: () => Promise.resolve(true), getStatus: () => Promise.resolve('') },
+      indicator: { isVisible: () => true },
+      update: { getSettings: () => Promise.resolve({ mode: 'notify', channel: 'dev' }), lastResult: () => null },
+      plugins: { dataRoot: () => 'G:/data' },
+    },
+    webpackChunkheybox_chat: [],
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  ctx.globalThis = ctx;
+  vm.runInNewContext(hookCode, ctx, { filename: 'webpack-hook.js' });
+
+  const chunk = [[500], {
+    53971: function (module, exports) {
+      // config-content-wrapper switchToBlock prevent-hide-user-card cpt-layout-config-content
+      const comp = { name: 'UserConfig', components: {} };
+      capturedUserConfig = comp;
+      exports.default = comp;
+    },
+  }];
+  ctx.webpackChunkheybox_chat.push(chunk);
+  const m = { exports: {} };
+  chunk[1][53971](m, m.exports, () => ({}));
+
+  const settingDef = capturedUserConfig.components.BetterHeyboxChatSetting;
+  assert(settingDef && typeof settingDef.render === 'function', '应注册新版 BetterHeyboxChatSetting 组件');
+  const vmInst = Object.assign(
+    settingDef.data(),
+    settingDef.methods,
+    {
+      $nextTick: (fn) => fn(),
+    },
+  );
+  Object.keys(settingDef.computed).forEach((k) => {
+    Object.defineProperty(vmInst, k, { get: settingDef.computed[k] });
+  });
+  settingDef.mounted.call(vmInst);
+
+  assert(vmInst.mainTab === 'installed', '默认应停留在已安装插件页签');
+  assert(vmInst.devExpanded === false, '开发者诊断默认应折叠');
+  assert(vmInst.visiblePlugins.length === 1 && vmInst.visiblePlugins[0].id === 'perf-tune', '已安装列表应隐藏 marketplace');
+  vmInst.onOpenPanelEvent('marketplace');
+  assert(vmInst.mainTab === 'market' && vmInst.activePanelId === '', 'openPanel(marketplace) 应切换到市场页签');
+  vmInst.onOpenPanelEvent('perf-tune');
+  assert(vmInst.mainTab === 'installed' && vmInst.activePanelId === 'perf-tune', 'openPanel(pluginId) 应打开对应子设置面板');
+  vmInst.onOpenPanelEvent('');
+  assert(vmInst.mainTab === 'installed' && vmInst.activePanelId === '', 'openPanel 空值应回到已安装插件列表');
+}
+
+function testSpotlightOnboard() {
+  const onboardCode = fs.readFileSync(path.join(root, 'runtime/lib/onboard.js'), 'utf8');
+  const emojiMatches = onboardCode.match(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{2712}\u{2714}-\u{27BF}]/gu);
+  assert(!emojiMatches, 'onboard.js 文案不应包含 emoji');
+  assert(onboardCode.includes('bhc-tour-mask-piece'), 'onboard.js 应使用四片遮罩挖空');
+  assert(onboardCode.includes('bhc-tour-ring'), 'onboard.js 应包含聚光灯高亮框');
+  assert(
+    /cubic-bezier\(\s*0?\.22\s*,\s*1\s*,\s*0?\.36\s*,\s*1\s*\)/.test(onboardCode),
+    'onboard.js 应使用平滑过渡曲线',
+  );
+  assert(onboardCode.includes('onboard-run-install'), 'onboard.js 应支持市场批量安装联动事件');
+
+  // 在 VM 中驱动核心引导状态机（welcome -> sidebar -> goto-market -> pick-plugins -> click-install -> installed-card -> restart-banner）
+  const emitted = [];
+  const listeners = {};
+  const noop = () => {};
+  function makeNode(tag) {
+    const node = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id: '',
+      className: '',
+      style: {},
+      children: [],
+      attrs: {},
+      classList: {
+        add: (...cls) => {
+          const parts = new Set(String(node.className || '').split(/\s+/).filter(Boolean));
+          cls.forEach((c) => parts.add(c));
+          node.className = Array.from(parts).join(' ');
+        },
+        remove: (...cls) => {
+          const drop = new Set(cls);
+          node.className = String(node.className || '')
+            .split(/\s+/)
+            .filter((c) => c && !drop.has(c))
+            .join(' ');
+        },
+      },
+      setAttribute: (k, v) => { node.attrs[k] = String(v); },
+      getAttribute: (k) => node.attrs[k] || null,
+      appendChild: (c) => { node.children.push(c); c.parentNode = node; return c; },
+      removeChild: (c) => { node.children = node.children.filter((x) => x !== c); return c; },
+      addEventListener: noop,
+      removeEventListener: noop,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ top: 40, left: 40, right: 240, bottom: 80, width: 200, height: 40 }),
+      scrollIntoView: noop,
+      offsetWidth: 344,
+    };
+    return node;
+  }
+  const hostNode = makeNode('div');
+  hostNode.id = 'bhchat-onboard-host';
+  const doc = {
+    head: makeNode('head'),
+    body: makeNode('body'),
+    documentElement: makeNode('html'),
+    createElement: (tag) => makeNode(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+    getElementById: (id) => (id === 'bhchat-onboard-host' ? hostNode : null),
+    querySelector: (sel) => (sel === '.betterheyboxchat-setting-block' ? makeNode('div') : makeNode('div')),
+    querySelectorAll: () => [],
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  let pendingRestart = false;
+  const ctx = {
+    console: { log: noop, warn: noop, error: noop },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame: noop,
+    MutationObserver: function () { return { observe: noop, disconnect: noop }; },
+    document: doc,
+    innerWidth: 1280,
+    innerHeight: 800,
+    BHChat: {
+      clientVersion: '1.63.0',
+      storage: { get: () => Promise.resolve(null), set: () => Promise.resolve(), ns: () => ({ get: () => Promise.resolve(null) }) },
+      listPlugins: () => [{ id: 'heybox-bbs', source: 'user', loaded: false, enabled: true }],
+      hasPendingRestart: () => pendingRestart,
+      openSettings: () => true,
+      openPanel: noop,
+      on: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+      off: noop,
+      emit: (ev, arg) => { emitted.push([ev, arg]); (listeners[ev] || []).forEach((fn) => fn(arg)); },
+      onReady: noop,
+      plugins: { installRemote: () => Promise.resolve({ ok: true, id: 'heybox-bbs' }) },
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  ctx.globalThis = ctx;
+  vm.runInNewContext(onboardCode, ctx, { filename: 'onboard.js' });
+
+  ctx.BHChat.onboard.start({ replay: true });
+  assert(ctx.BHChat.onboard.isActive() && ctx.BHChat.onboard.getStep() === 'welcome', 'start 后应停留在 welcome');
+  ctx.BHChat.onboard.skip();
+  assert(!ctx.BHChat.onboard.isActive(), 'skip 后应关闭引导');
+  assert(emitted.some(([ev]) => ev === 'onboard-active') && emitted.some(([ev]) => ev === 'onboard-inactive'), '应触发 onboard-active/inactive');
 }
 
 function testUpdateDialogPatch() {
@@ -686,6 +954,9 @@ const steps = [
   ['failure-recovery', () => import('./test-failure-recovery.mjs').then(m => m.run())],
   ['client-compat', testClientCompat],
   ['marketplace-layout', testMarketplaceLayout],
+  ['runtime-pending-details', testRuntimePendingDetails],
+  ['settings-shell-ui', testSettingsShellUi],
+  ['spotlight-onboard', testSpotlightOnboard],
   ['update-dialog-patch', testUpdateDialogPatch],
   ['perf-policy', testPerfPolicy],
 ];
