@@ -208,6 +208,24 @@ function patchElectron(mod) {
 
   if (mod.ipcMain && !mod.ipcMain.__bhchat_dt_ipc) {
     mod.ipcMain.__bhchat_dt_ipc = true;
+    mod.ipcMain.handle('bhchat:get-main-pid', async (event) => {
+      if (!isTrustedMainFrame(event)) return null;
+      return process.pid;
+    });
+    mod.ipcMain.handle('bhchat:quit-app', async (event) => {
+      if (!isTrustedMainFrame(event)) return { ok: false, error: 'untrusted sender' };
+      setTimeout(() => {
+        try {
+          if (mod.app && typeof mod.app.quit === 'function') mod.app.quit();
+        } catch (err) {}
+      }, 150);
+      setTimeout(() => {
+        try {
+          if (mod.app && typeof mod.app.exit === 'function') mod.app.exit(0);
+        } catch (err) {}
+      }, 1500);
+      return { ok: true };
+    });
     mod.ipcMain.on('bhchat:open-devtools', (event) => {
       if (!isTrustedMainFrame(event)) return;
       if (!isDevToolsEnabled()) return;

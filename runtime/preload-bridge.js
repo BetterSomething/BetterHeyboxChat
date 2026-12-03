@@ -307,6 +307,14 @@
         return patchGuard.writeBlockFlags(__dirname, flags);
       },
     },
+    app: {
+      getMainPid: function () {
+        return ipcRenderer.invoke('bhchat:get-main-pid');
+      },
+      quit: function () {
+        return ipcRenderer.invoke('bhchat:quit-app');
+      },
+    },
     guest: {
       watch: function (spec) {
         return ipcRenderer.invoke('bhchat:guest-watch', spec || {});

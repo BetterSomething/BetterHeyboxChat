@@ -327,13 +327,42 @@ function isBlockedChannel(channel) {
   return (
     channel === 'update-client' ||
     channel === 'updateAsarResource' ||
-    channel === 'setAsarVersion'
+    channel === 'setAsarVersion' ||
+    channel === 'exe-update:status' ||
+    channel === 'exe-update:download' ||
+    channel === 'exe-update:install-now'
   );
 }
 
+function blockedHandleResponse(channel) {
+  if (channel === 'exe-update:status') {
+    return {
+      status: 'idle',
+      ok: false,
+      blocked: true,
+      message: 'BetterHeyboxChat 已屏蔽客户端更新',
+    };
+  }
+  if (channel === 'exe-update:download' || channel === 'exe-update:install-now') {
+    return {
+      status: 'blocked',
+      ok: false,
+      blocked: true,
+      message: 'BetterHeyboxChat 已屏蔽客户端更新',
+    };
+  }
+  return { ok: false, blocked: true };
+}
+
 function shouldInterceptChannel(channel, flags, event) {
-  if (channel === 'update-client' && flags.client) {
-    if (event && event.sender && typeof event.sender.send === 'function') {
+  if (
+    (channel === 'update-client' ||
+      channel === 'exe-update:status' ||
+      channel === 'exe-update:download' ||
+      channel === 'exe-update:install-now') &&
+    flags.client
+  ) {
+    if (channel === 'update-client' && event && event.sender && typeof event.sender.send === 'function') {
       try {
         event.sender.send('update-result', {
           ok: false,
@@ -347,7 +376,9 @@ function shouldInterceptChannel(channel, flags, event) {
   if ((channel === 'updateAsarResource' || channel === 'setAsarVersion') && flags.hotfix) {
     if (channel === 'updateAsarResource' && event && event.sender && typeof event.sender.send === 'function') {
       try {
-        event.sender.send('updateAsarResource:callback', 'error', {
+        // 1.63.0 updateAsar 收到 'error' 会回退触发 downloadExeUpdate，发 'blocked' 中止热更且不触发回退
+        event.sender.send('updateAsarResource:callback', 'blocked', {
+          blocked: true,
           message: 'BetterHeyboxChat 已屏蔽热更新',
         });
       } catch (err) {}
@@ -394,7 +425,7 @@ function wrapIpcMain(ipcMain, getFlags) {
         return origHandle(channel, function (event) {
           var flags = typeof getFlags === 'function' ? getFlags() || {} : {};
           if (shouldInterceptChannel(channel, flags, event)) {
-            return { ok: false, blocked: true };
+            return blockedHandleResponse(channel);
           }
           return listener.apply(this, arguments);
         });

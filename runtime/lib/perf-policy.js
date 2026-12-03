@@ -15,11 +15,13 @@ var DISK_CACHE_A = 64 * 1024 * 1024;
 var DISK_CACHE_C = 32 * 1024 * 1024;
 var PROCESS_SET_QUOTA = 0x0100;
 var PROCESS_QUERY_INFORMATION = 0x0400;
+var NATIVE_PROCESS_NAME = 'HeyboxChat.exe';
 
 var appliedAtBoot = null;
 var lastTrim = null;
 var lastTrimAt = 0;
 var trimInFlight = null;
+var cachedNativeLookup = null;
 
 function normalizeMode(mode) {
   var text = String(mode || 'A').toUpperCase();
@@ -199,14 +201,75 @@ function collectAppPids(mod, sender) {
 }
 
 function findShell() {
-  var candidates = ['pwsh', 'pwsh.exe'];
   var root = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
-  candidates.push(path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'));
-  return candidates;
+  var winPs = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  var raw = process.platform === 'win32' ? [winPs, 'pwsh.exe'] : ['pwsh', winPs];
+  var seen = Object.create(null);
+  var out = [];
+  for (var i = 0; i < raw.length; i += 1) {
+    var cmd = String(raw[i] || '').trim();
+    var key = cmd.toLowerCase();
+    if (!key || seen[key]) continue;
+    seen[key] = true;
+    out.push(cmd);
+  }
+  return out;
 }
 
-function runPowerShell(script) {
+function loadNativeWorkingSetHelper(opts) {
+  opts = opts || {};
+  if (Object.prototype.hasOwnProperty.call(opts, 'nativeHelper')) {
+    var injected = opts.nativeHelper;
+    if (injected && typeof injected.setProcessWorkingSet === 'function') {
+      return { ok: true, helper: injected, source: 'injected' };
+    }
+    return { ok: false, error: 'invalid-native-helper', helper: null };
+  }
+
+  var useCache = !opts.addonDir && !opts.arch;
+  if (useCache && cachedNativeLookup) {
+    return cachedNativeLookup;
+  }
+
+  var arch = opts.arch || process.arch;
+  var archFile = arch === 'ia32' ? 'get_endpoint_info_32.node' : 'get_endpoint_info.node';
+  var baseAddonDir = opts.addonDir || path.join(__dirname, '..', '..', 'addon');
+  var addonPath = path.join(baseAddonDir, archFile);
+  var res;
+  try {
+    if (!fs.existsSync(addonPath)) {
+      res = { ok: false, error: 'native-not-found', path: addonPath, helper: null };
+    } else {
+      var mod = require(addonPath);
+      if (mod && typeof mod.setProcessWorkingSet === 'function') {
+        res = { ok: true, helper: mod, path: addonPath, source: 'addon' };
+      } else {
+        res = { ok: false, error: 'native-missing-export', path: addonPath, helper: null };
+      }
+    }
+  } catch (err) {
+    res = {
+      ok: false,
+      error: String(err && err.message ? err.message : err),
+      path: addonPath,
+      helper: null,
+    };
+  }
+
+  if (useCache) {
+    cachedNativeLookup = res;
+  }
+  return res;
+}
+
+function roundMs(startNs) {
+  var diffMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+  return Math.round(diffMs * 1000) / 1000;
+}
+
+function runPowerShell(script, opts) {
   var shells = findShell();
+  var spawnExec = opts && typeof opts.spawnFn === 'function' ? opts.spawnFn : spawn;
 
   function runWith(cmd) {
     return new Promise(function (resolve) {
@@ -218,7 +281,7 @@ function runPowerShell(script) {
       }
       var child;
       try {
-        child = spawn(cmd, ['-NoProfile', '-NonInteractive', '-Command', script], {
+        child = spawnExec(cmd, ['-NoProfile', '-NonInteractive', '-Command', script], {
           windowsHide: true,
         });
       } catch (err) {
@@ -233,10 +296,15 @@ function runPowerShell(script) {
           child.kill();
         } catch (err) {}
       }, 12000);
-      if (child.stdout) {
+      if (child && child.stdout) {
         child.stdout.on('data', function (buf) {
           out += String(buf);
         });
+      }
+      if (!child || typeof child.on !== 'function') {
+        clearTimeout(timer);
+        done({ ok: false, error: 'invalid-spawn-result' });
+        return;
       }
       child.on('error', function (err) {
         clearTimeout(timer);
@@ -279,10 +347,11 @@ function runPowerShell(script) {
   return tryNext(0);
 }
 
-function emptyWorkingSet(pids) {
+function emptyWorkingSet(pids, opts) {
   if (trimInFlight) {
     return trimInFlight;
   }
+  opts = opts || {};
   var now = Date.now();
   if (lastTrimAt && now - lastTrimAt < TRIM_INTERVAL_MS) {
     lastTrim = { at: lastTrimAt, ok: false, skipped: 'rate-limit', trimmed: 0 };
@@ -298,6 +367,27 @@ function emptyWorkingSet(pids) {
   if (!list.length) {
     lastTrim = { at: now, ok: false, error: 'no-pids', trimmed: 0 };
     return Promise.resolve(lastTrim);
+  }
+
+  var startNs = process.hrtime.bigint();
+  var nativeLookup = loadNativeWorkingSetHelper(opts);
+  if (nativeLookup && nativeLookup.ok && nativeLookup.helper) {
+    try {
+      var ret = nativeLookup.helper.setProcessWorkingSet(NATIVE_PROCESS_NAME, -1, -1);
+      if (ret !== false) {
+        lastTrimAt = Date.now();
+        lastTrim = {
+          at: lastTrimAt,
+          ok: true,
+          trimmed: list.length,
+          method: 'native',
+          durationMs: roundMs(startNs),
+        };
+        return Promise.resolve(lastTrim);
+      }
+    } catch (err) {
+      // 原生接口异常时自动回退 PowerShell
+    }
   }
 
   var script = [
@@ -324,16 +414,25 @@ function emptyWorkingSet(pids) {
     'Write-Output $n',
   ].join('\n');
 
-  trimInFlight = runPowerShell(script)
+  trimInFlight = runPowerShell(script, opts)
     .then(function (result) {
+      var durationMs = roundMs(startNs);
       if (result && result.ok) {
         lastTrimAt = Date.now();
-        lastTrim = { at: lastTrimAt, ok: true, trimmed: result.trimmed };
+        lastTrim = {
+          at: lastTrimAt,
+          ok: true,
+          trimmed: result.trimmed,
+          method: 'powershell',
+          durationMs: durationMs,
+        };
         return lastTrim;
       }
       lastTrim = {
         at: Date.now(),
         ok: false,
+        method: 'powershell',
+        durationMs: durationMs,
         error: result && result.error ? result.error : 'trim-failed',
         trimmed: result && result.trimmed ? result.trimmed : 0,
       };
@@ -349,20 +448,51 @@ function emptyWorkingSet(pids) {
 function collectAppMemory(mod) {
   var kb = 0;
   var count = 0;
+  var cpuSum = 0;
+  var breakdown = {
+    browserKb: 0,
+    rendererKb: 0,
+    gpuKb: 0,
+    utilityKb: 0,
+    otherKb: 0,
+  };
   try {
     if (mod && mod.app && typeof mod.app.getAppMetrics === 'function') {
       (mod.app.getAppMetrics() || []).forEach(function (item) {
-        var mem = item && item.memory;
+        if (!item) return;
+        var cpu = item.cpu && Number(item.cpu.percentCPUUsage);
+        if (isFinite(cpu) && cpu >= 0) {
+          cpuSum += cpu;
+        }
+        var mem = item.memory;
         if (!mem) return;
         var ws = Number(mem.workingSetSize);
         if (ws > 0) {
           kb += ws;
           count += 1;
+          var kind = String(item.type || '').toLowerCase();
+          if (kind === 'browser') {
+            breakdown.browserKb += ws;
+          } else if (kind === 'tab' || kind === 'renderer') {
+            breakdown.rendererKb += ws;
+          } else if (kind === 'gpu') {
+            breakdown.gpuKb += ws;
+          } else if (kind === 'utility') {
+            breakdown.utilityKb += ws;
+          } else {
+            breakdown.otherKb += ws;
+          }
         }
       });
     }
   } catch (err) {}
-  return { ok: kb > 0, workingSetKb: kb, processes: count };
+  return {
+    ok: kb > 0,
+    workingSetKb: kb,
+    processes: count,
+    cpuPercent: Math.round(cpuSum * 10) / 10,
+    breakdown: breakdown,
+  };
 }
 
 function getRuntimeStatus(config) {
@@ -373,6 +503,13 @@ function getRuntimeStatus(config) {
     needsRestart: needsRestart(config),
     lastTrim: lastTrim,
   };
+}
+
+function resetRuntimeStateForTest() {
+  lastTrim = null;
+  lastTrimAt = 0;
+  trimInFlight = null;
+  cachedNativeLookup = null;
 }
 
 module.exports = {
@@ -391,8 +528,10 @@ module.exports = {
   needsRestart: needsRestart,
   windowStateFrom: windowStateFrom,
   collectAppPids: collectAppPids,
+  loadNativeWorkingSetHelper: loadNativeWorkingSetHelper,
   emptyWorkingSet: emptyWorkingSet,
   collectAppMemory: collectAppMemory,
   getRuntimeStatus: getRuntimeStatus,
   hasPerfTunePlugin: hasPerfTunePlugin,
+  resetRuntimeStateForTest: resetRuntimeStateForTest,
 };

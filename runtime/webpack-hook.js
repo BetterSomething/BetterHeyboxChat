@@ -6,7 +6,7 @@
  * 换成了 53971），所以这里**不把数字 ID 当入口**：按工厂源码里的稳定标记逐个探测。
  * - 设置页组件：config-content-wrapper + switchToBlock + prevent-hide-user-card + cpt-layout-config-content
  * - 设置菜单项数组：about_heychat + feedback_history + InviteSetting + AboutHeychat
- * - 强制更新弹窗：cpt-update-dialog + setUpdateConfig
+ * - 更新弹窗：cpt-update-dialog + (setUpdateConfig | initDialog)
  * 上述标记在 1.56.0 及之后的已实测版本上各自唯一命中（新版未命中会重扫降级）。
  */
 (function () {
@@ -1171,7 +1171,7 @@
     '<p class="bhchat-update-notice">注意：更新黑盒语音后，BetterHeyboxChat 可能需要重新安装。</p>';
 
   function injectOfficialUpdateNotice(vm) {
-    if (!vm || !vm.dialogData || typeof vm.dialogData !== 'object') return false;
+    if (!vm || vm.onlyShowLogs || !vm.dialogData || typeof vm.dialogData !== 'object') return false;
     var data = vm.dialogData;
     if (data.__bhchat_notice) return true;
     if (typeof data.version_content !== 'string') data.version_content = '';
@@ -1182,7 +1182,7 @@
 
   function restoreOfficialUpdateCancel(vm) {
     if (!vm || !vm.updateConfig) return false;
-    if (vm.isUpdating || vm.isExtracting) return false;
+    if (vm.isUpdating || vm.isExtracting || vm.installing) return false;
     if (vm.onlyShowLogs || vm.relaunchReady) return false;
     var cancel = vm.updateConfig.cancel;
     if (cancel && cancel.text) return false;
@@ -1200,7 +1200,12 @@
     while (vm) {
       var name = vm.$options && vm.$options.name;
       if (name === 'UpdateDialog') return vm;
-      if (vm.updateConfig && typeof vm.setUpdateConfig === 'function') return vm;
+      if (
+        vm.updateConfig &&
+        (typeof vm.setUpdateConfig === 'function' || typeof vm.initDialog === 'function')
+      ) {
+        return vm;
+      }
       vm = vm.$parent;
     }
     return null;
@@ -1235,7 +1240,10 @@
   function looksLikeUpdateDialogFactory(factory) {
     if (typeof factory !== 'function' || factory.__bhchat_wrapped) return false;
     var src = factorySource(factory);
-    return src.indexOf('cpt-update-dialog') !== -1 && src.indexOf('setUpdateConfig') !== -1;
+    return (
+      src.indexOf('cpt-update-dialog') !== -1 &&
+      (src.indexOf('setUpdateConfig') !== -1 || src.indexOf('initDialog') !== -1)
+    );
   }
 
   function patchUpdateDialogExports(exports) {
@@ -1243,28 +1251,64 @@
     if (!comp) return false;
     var target = comp.options || comp;
     var methods = target.methods;
-    if (!methods || typeof methods.setUpdateConfig !== 'function') return false;
-    if (target.name && target.name !== 'UpdateDialog') return false;
-    if (
-      !target.name &&
-      Function.prototype.toString.call(methods.setUpdateConfig).indexOf('force_update') === -1
-    ) {
-      return false;
+    if (!methods) return false;
+
+    if (typeof methods.setUpdateConfig === 'function') {
+      if (target.name && target.name !== 'UpdateDialog') return false;
+      if (
+        !target.name &&
+        Function.prototype.toString.call(methods.setUpdateConfig).indexOf('force_update') === -1
+      ) {
+        return false;
+      }
+      if (methods.setUpdateConfig.__bhchat_closable) return true;
+      var origSet = methods.setUpdateConfig;
+      methods.setUpdateConfig = function () {
+        try {
+          // arguments[0] 即 dialogData，先注入再让官方渲染，首次渲染就带提示
+          injectOfficialUpdateNotice(arguments[0] ? { dialogData: arguments[0] } : this);
+        } catch (err) {}
+        var result = origSet.apply(this, arguments);
+        restoreOfficialUpdateCancel(this);
+        return result;
+      };
+      methods.setUpdateConfig.__bhchat_closable = true;
+      console.log('[BetterHeyboxChat] UpdateDialog setUpdateConfig patched');
+      return true;
     }
-    if (methods.setUpdateConfig.__bhchat_closable) return true;
-    var orig = methods.setUpdateConfig;
-    methods.setUpdateConfig = function () {
-      try {
-        // arguments[0] 即 dialogData，先注入再让官方渲染，首次渲染就带提示
-        injectOfficialUpdateNotice(arguments[0] ? { dialogData: arguments[0] } : this);
-      } catch (err) {}
-      var result = orig.apply(this, arguments);
-      restoreOfficialUpdateCancel(this);
-      return result;
-    };
-    methods.setUpdateConfig.__bhchat_closable = true;
-    console.log('[BetterHeyboxChat] UpdateDialog setUpdateConfig patched');
-    return true;
+
+    if (typeof methods.initDialog === 'function') {
+      if (target.name && target.name !== 'UpdateDialog') return false;
+      if (
+        !target.name &&
+        Function.prototype.toString.call(methods.initDialog).indexOf('onlyShowLogs') === -1
+      ) {
+        return false;
+      }
+      if (methods.initDialog.__bhchat_closable) return true;
+      var origInit = methods.initDialog;
+      methods.initDialog = function () {
+        var opts = arguments[0];
+        if (opts && typeof opts === 'object' && !opts.onlyShowLogs && opts.dialogData) {
+          try {
+            injectOfficialUpdateNotice({ dialogData: opts.dialogData, onlyShowLogs: false });
+          } catch (err) {}
+        }
+        var result = origInit.apply(this, arguments);
+        if (!this.onlyShowLogs) {
+          try {
+            injectOfficialUpdateNotice(this);
+          } catch (err2) {}
+          restoreOfficialUpdateCancel(this);
+        }
+        return result;
+      };
+      methods.initDialog.__bhchat_closable = true;
+      console.log('[BetterHeyboxChat] UpdateDialog initDialog patched');
+      return true;
+    }
+
+    return false;
   }
 
   function patchLoadedUpdateDialog(requireFn) {
@@ -1304,7 +1348,10 @@
     var src = factorySource(factory);
     if (hasAllMarkers(src, SETTINGS_BLOCKS_MARKERS)) return 'blocks';
     if (hasAllMarkers(src, USER_CONFIG_MARKERS)) return 'userconfig';
-    if (src.indexOf('cpt-update-dialog') !== -1 && src.indexOf('setUpdateConfig') !== -1) {
+    if (
+      src.indexOf('cpt-update-dialog') !== -1 &&
+      (src.indexOf('setUpdateConfig') !== -1 || src.indexOf('initDialog') !== -1)
+    ) {
       return 'updatedialog';
     }
     return '';
