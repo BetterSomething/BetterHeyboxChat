@@ -4,7 +4,14 @@
  */
 'use strict';
 
-var DEFAULT_MIRROR = 'https://gh.qmqaq.top/';
+var mirrorRace = require('./mirror-race.js');
+
+var DEFAULT_MIRROR = mirrorRace.DEFAULT_MIRROR;
+var DEFAULT_GITHUB_MIRRORS = mirrorRace.DEFAULT_GITHUB_MIRRORS;
+var OPENLIST_ORIGIN = mirrorRace.OPENLIST_ORIGIN;
+var OPENLIST_SHARE_ROOT = mirrorRace.OPENLIST_SHARE_ROOT;
+var PROBE_TIMEOUT_MS = 6000;
+var MANIFEST_RACE_TIMEOUT_MS = 12000;
 var REPO_DOWNLOAD = 'https://github.com/BetterSomething/BetterHeyboxChat/releases/download/';
 var LATEST_MANIFEST =
   'https://github.com/BetterSomething/BetterHeyboxChat/releases/latest/download/update.json';
@@ -25,27 +32,23 @@ var verifiedInstallers = new Map();
 var activeDownloadPromise = null;
 var activeDownloadArtifact = '';
 
-function normalizeMirrorPrefix(mirror) {
-  var raw = String(mirror || '').trim();
-  if (!raw) raw = DEFAULT_MIRROR;
-  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
-    raw = 'https://' + raw.replace(/^\/+/, '');
-  }
-  try {
-    var parsed = new URL(raw);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return DEFAULT_MIRROR;
-    }
-    raw = parsed.href;
-  } catch (err) {
-    return DEFAULT_MIRROR;
-  }
-  if (raw.charAt(raw.length - 1) !== '/') raw += '/';
-  return raw;
+var normalizeMirrorPrefix = mirrorRace.normalizeMirrorPrefix;
+var joinMirrorUrl = mirrorRace.joinMirrorUrl;
+var isLoopbackMirror = mirrorRace.isLoopbackMirror;
+var resolveMirrorPool = mirrorRace.resolveMirrorPool;
+var openlistGetDownloadUrl = mirrorRace.openlistGetDownloadUrl;
+
+function requestResponse(url, opts) {
+  return mirrorRace.requestResponse(
+    url,
+    Object.assign({ maxBytes: MAX_JSON_BYTES, userAgent: USER_AGENT }, opts),
+  );
 }
 
-function joinMirrorUrl(mirror, target) {
-  return normalizeMirrorPrefix(mirror) + String(target || '').replace(/^\/+/, '');
+function requestBuffer(url, opts) {
+  return requestResponse(url, opts).then(function (res) {
+    return res.buffer;
+  });
 }
 
 function directManifestUrl(channel) {
@@ -281,134 +284,6 @@ function splitRanges(total, threads) {
   return ranges;
 }
 
-function requestResponse(url, opts) {
-  opts = opts || {};
-  var maxBytes = opts.maxBytes || MAX_JSON_BYTES;
-  var timeout = opts.timeout || 20000;
-  var redirects = opts.redirects || 0;
-  var extraHeaders = opts.headers || {};
-  return new Promise(function (resolve, reject) {
-    var settled = false;
-    function doneResolve(val) {
-      if (settled) return;
-      settled = true;
-      resolve(val);
-    }
-    function doneReject(err) {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    }
-    var parsedUrl;
-    try {
-      parsedUrl = new URL(String(url || ''));
-    } catch (err) {
-      doneReject(new Error('非法下载地址'));
-      return;
-    }
-    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-      doneReject(new Error('非法下载地址'));
-      return;
-    }
-    var href = parsedUrl.toString();
-    var lib = parsedUrl.protocol === 'https:' ? require('https') : require('http');
-    var headers = { 'User-Agent': USER_AGENT, Accept: opts.accept || '*/*' };
-    Object.keys(extraHeaders).forEach(function (key) {
-      if (extraHeaders[key] != null) headers[key] = extraHeaders[key];
-    });
-    var reqOpts = { timeout: timeout, headers: headers };
-    if (opts.agent && parsedUrl.protocol === 'https:') reqOpts.agent = opts.agent;
-    var req = lib.get(href, reqOpts, function (res) {
-      var loc = res.headers && res.headers.location;
-      if (
-        (res.statusCode === 301 ||
-          res.statusCode === 302 ||
-          res.statusCode === 303 ||
-          res.statusCode === 307 ||
-          res.statusCode === 308) &&
-        loc
-      ) {
-        res.resume();
-        if (redirects >= 5) {
-          doneReject(new Error('重定向次数过多'));
-          return;
-        }
-        var nextUrl;
-        try {
-          nextUrl = new URL(loc, href);
-        } catch (err) {
-          doneReject(new Error('非法重定向地址'));
-          return;
-        }
-        if (parsedUrl.protocol === 'https:' && nextUrl.protocol === 'http:') {
-          doneReject(new Error('禁止 HTTPS 重定向降级为 HTTP'));
-          return;
-        }
-        if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
-          doneReject(new Error('非法重定向协议'));
-          return;
-        }
-        settled = true;
-        resolve(requestResponse(nextUrl.toString(), Object.assign({}, opts, { redirects: redirects + 1 })));
-        return;
-      }
-      if (opts.allowStatuses) {
-        var allowed = opts.allowStatuses.indexOf(res.statusCode) >= 0;
-        if (!allowed) {
-          res.resume();
-          doneReject(new Error('下载失败 HTTP ' + res.statusCode));
-          return;
-        }
-      } else if (res.statusCode !== 200) {
-        res.resume();
-        doneReject(new Error('下载失败 HTTP ' + res.statusCode));
-        return;
-      }
-      var chunks = [];
-      var received = 0;
-      var announced = parseInt(res.headers['content-length'], 10) || 0;
-      res.on('data', function (chunk) {
-        if (settled) return;
-        received += chunk.length;
-        if (received > maxBytes) {
-          req.destroy();
-          doneReject(new Error('文件过大'));
-          return;
-        }
-        if (typeof opts.onProgress === 'function') {
-          opts.onProgress({ received: received, total: announced });
-        }
-        chunks.push(chunk);
-      });
-      res.on('error', function (err) {
-        doneReject(err);
-      });
-      res.on('end', function () {
-        if (settled) return;
-        doneResolve({
-          statusCode: res.statusCode,
-          headers: res.headers || {},
-          buffer: Buffer.concat(chunks),
-        });
-      });
-    });
-    if (opts.onRequest) opts.onRequest(req);
-    req.on('error', function (err) {
-      doneReject(err);
-    });
-    req.on('timeout', function () {
-      req.destroy();
-      doneReject(new Error('下载超时'));
-    });
-  });
-}
-
-function requestBuffer(url, opts) {
-  return requestResponse(url, opts).then(function (res) {
-    return res.buffer;
-  });
-}
-
 function parseContentRangeTotal(header) {
   var match = /\/(\d+)\s*$/.exec(String(header || ''));
   return match ? parseInt(match[1], 10) : 0;
@@ -546,12 +421,29 @@ function mergeOfficialManifest(apiParsed, jsonParsed) {
 function fetchManifest(opts) {
   opts = opts || {};
   var channel = opts.channel === 'release' ? 'release' : 'dev';
-  var mirror = opts.mirror || DEFAULT_MIRROR;
+  var loopbackOnly = isLoopbackMirror(opts.mirror) && !Array.isArray(opts.mirrors);
+  var mirrors = resolveMirrorPool(opts.mirror, opts.mirrors);
+  var useOpenList = opts.openlist !== false && (!loopbackOnly || !!opts.openlistOrigin);
+  var useDirect = opts.direct !== false && !loopbackOnly;
+  var activeReqs = [];
+
+  function trackReq(req) {
+    if (req) activeReqs.push(req);
+  }
+  function abortAll() {
+    activeReqs.forEach(function (req) {
+      try {
+        req.destroy();
+      } catch (err) {}
+    });
+    activeReqs = [];
+  }
 
   function fetchOfficialApi() {
     return requestBuffer(apiUrl(channel), {
       accept: 'application/vnd.github+json',
-      timeout: 15000,
+      timeout: MANIFEST_RACE_TIMEOUT_MS,
+      onRequest: trackReq,
     }).then(function (buf) {
       var json;
       try {
@@ -566,56 +458,59 @@ function fetchManifest(opts) {
   function fetchUpdateJson(url, timeoutMs) {
     return requestBuffer(url, {
       accept: 'application/json',
-      timeout: timeoutMs || 15000,
+      timeout: timeoutMs || MANIFEST_RACE_TIMEOUT_MS,
+      onRequest: trackReq,
     }).then(function (buf) {
       return parseManifest(buf.toString('utf8'));
     });
   }
 
-  var apiResult = null;
-  var lastErr = null;
+  var tasks = [];
+  if (useOpenList) {
+    tasks.push(function () {
+      var sharePath = OPENLIST_SHARE_ROOT + '/' + channel + '/update.json';
+      return mirrorRace.openlistResolveAndFetch(
+        sharePath,
+        function (dlUrl) {
+          return fetchUpdateJson(dlUrl, MANIFEST_RACE_TIMEOUT_MS);
+        },
+        {
+          openlistOrigin: opts.openlistOrigin,
+          timeout: 8000,
+          onRequest: trackReq,
+        },
+      );
+    });
+  }
+  mirrors.forEach(function (m) {
+    tasks.push(function () {
+      return fetchUpdateJson(manifestUrl(channel, m), MANIFEST_RACE_TIMEOUT_MS);
+    });
+  });
+  if (useDirect) {
+    tasks.push(function () {
+      return fetchUpdateJson(directManifestUrl(channel), MANIFEST_RACE_TIMEOUT_MS);
+    });
+    tasks.push(fetchOfficialApi);
+  }
 
-  return fetchOfficialApi()
-    .then(
-      function (parsed) {
-        if (parsed && parsed.ok) {
-          apiResult = parsed;
-        }
-        // 继续尝试官方 update.json 以补齐完整更新说明或 sha256（若 API 无 digest）
-        return fetchUpdateJson(directManifestUrl(channel), 12000).catch(function (err) {
-          lastErr = err;
-          return null;
-        });
+  return mirrorRace.raceFirst(
+    tasks,
+    function (res) {
+      return !!(res && res.ok && isFullSha256(res.manifest && res.manifest.sha256));
+    },
+    {
+      isFallback: function (res) {
+        return !!(res && res.ok);
       },
-      function (err) {
-        lastErr = err;
-        return fetchUpdateJson(directManifestUrl(channel), 15000).catch(function (directErr) {
-          lastErr = directErr;
-          return null;
-        });
-      },
-    )
-    .then(function (directParsed) {
-      var merged = mergeOfficialManifest(apiResult, directParsed);
-      if (merged && merged.ok && isFullSha256(merged.manifest.sha256)) {
-        return merged;
-      }
-      // 当官方直连均因网络问题失败（或官方 API 缺少 sha256 且直连 update.json 不可达）时，回退加速镜像
-      return fetchUpdateJson(manifestUrl(channel, mirror), 20000)
-        .then(function (mirrorParsed) {
-          if (apiResult && apiResult.ok) {
-            var combined = mergeOfficialManifest(apiResult, mirrorParsed);
-            if (combined && combined.ok) return combined;
-          }
-          if (mirrorParsed && mirrorParsed.ok) return mirrorParsed;
-          if (merged && merged.ok) return merged;
-          return mirrorParsed || { ok: false, error: '获取更新清单失败' };
-        })
-        .catch(function (mirrorErr) {
-          if (merged && merged.ok) return merged;
-          var errObj = mirrorErr || lastErr;
-          return { ok: false, error: (errObj && errObj.message) || String(errObj || '检查更新失败') };
-        });
+      onAbortAll: abortAll,
+    },
+  )
+    .then(function (outcome) {
+      if (outcome.winner) return outcome.winner;
+      if (outcome.fallback) return outcome.fallback;
+      var errObj = outcome.lastErr;
+      return { ok: false, error: (errObj && errObj.message) || String(errObj || '检查更新失败') };
     })
     .catch(function (err) {
       return { ok: false, error: (err && err.message) || String(err) };
@@ -629,6 +524,147 @@ function sha256Buffer(buf) {
 function createDownloadAgent(threads) {
   var https = require('https');
   return new https.Agent({ keepAlive: true, maxSockets: Math.max(1, threads) });
+}
+
+function buildInstallerCandidates(manifest, opts) {
+  opts = opts || {};
+  var loopbackOnly = isLoopbackMirror(opts.mirror) && !Array.isArray(opts.mirrors);
+  var mirrors = resolveMirrorPool(opts.mirror, opts.mirrors);
+  var useOpenList = opts.openlist !== false && (!loopbackOnly || !!opts.openlistOrigin);
+  var useDirect = opts.direct !== false && !loopbackOnly;
+  var candidates = [];
+
+  if (useOpenList) {
+    var sharePath = OPENLIST_SHARE_ROOT + '/' + manifest.channel + '/' + manifest.artifact;
+    if (!opts.openlistOrigin) {
+      candidates.push({
+        name: 'openlist',
+        resolveUrl: function () {
+          return Promise.resolve(mirrorRace.openlistShareDirectUrl(sharePath));
+        },
+        fallbackResolveUrl: function (agent) {
+          return openlistGetDownloadUrl(sharePath, {
+            timeout: PROBE_TIMEOUT_MS,
+            agent: agent,
+          });
+        },
+      });
+    } else {
+      candidates.push({
+        name: 'openlist',
+        resolveUrl: function (agent) {
+          return openlistGetDownloadUrl(sharePath, {
+            openlistOrigin: opts.openlistOrigin,
+            timeout: PROBE_TIMEOUT_MS,
+            agent: agent,
+          });
+        },
+      });
+    }
+  }
+  mirrors.forEach(function (m) {
+    var u = installerUrl(manifest, m);
+    if (u) {
+      candidates.push({
+        name: m,
+        resolveUrl: function () {
+          return Promise.resolve(u);
+        },
+      });
+    }
+  });
+  if (useDirect) {
+    var direct = REPO_DOWNLOAD + manifest.tag + '/' + manifest.artifact;
+    candidates.push({
+      name: 'github-direct',
+      resolveUrl: function () {
+        return Promise.resolve(direct);
+      },
+    });
+  }
+  return candidates;
+}
+
+function rankCandidatesBySpeed(candidates, opts) {
+  var probeTimeout = opts.probeTimeout || PROBE_TIMEOUT_MS;
+  return Promise.all(
+    candidates.map(function (cand) {
+      var start = Date.now();
+      return cand
+        .resolveUrl(opts.agent)
+        .then(function (url) {
+          if (!url) throw new Error('下载地址为空');
+          return probeRangeSupport(url, {
+            accept: opts.accept,
+            timeout: probeTimeout,
+            agent: opts.agent,
+          }).then(function (probe) {
+            if (probe.total > MAX_INSTALLER_BYTES) {
+              throw new Error('文件过大');
+            }
+            return {
+              name: cand.name,
+              url: url,
+              probe: probe,
+              latencyMs: Date.now() - start,
+              ok: true,
+            };
+          });
+        })
+        .catch(function (err) {
+          if (typeof cand.fallbackResolveUrl === 'function') {
+            return cand
+              .fallbackResolveUrl(opts.agent)
+              .then(function (fbUrl) {
+                if (!fbUrl) throw new Error('下载地址为空');
+                return probeRangeSupport(fbUrl, {
+                  accept: opts.accept,
+                  timeout: probeTimeout,
+                  agent: opts.agent,
+                }).then(function (probe) {
+                  if (probe.total > MAX_INSTALLER_BYTES) {
+                    throw new Error('文件过大');
+                  }
+                  return {
+                    name: cand.name,
+                    url: fbUrl,
+                    probe: probe,
+                    latencyMs: Date.now() - start,
+                    ok: true,
+                  };
+                });
+              })
+              .catch(function (fbErr) {
+                return { name: cand.name, ok: false, error: fbErr || err };
+              });
+          }
+          return { name: cand.name, ok: false, error: err };
+        });
+    }),
+  ).then(function (results) {
+    var winners = results.filter(function (r) {
+      return r.ok;
+    });
+    winners.sort(function (a, b) {
+      return a.latencyMs - b.latencyMs;
+    });
+    var reportRows = results
+      .map(function (r) {
+        return {
+          name: r.name,
+          label: mirrorRace.sourceDisplayName(r.name),
+          ok: !!r.ok,
+          latencyMs: r.latencyMs || 0,
+          error: r.error ? (r.error.message || String(r.error)) : '',
+        };
+      })
+      .sort(function (a, b) {
+        if (a.ok !== b.ok) return a.ok ? -1 : 1;
+        return a.latencyMs - b.latencyMs;
+      });
+    mirrorRace.recordRaceResult('update-download', winners[0] ? winners[0].name : '', reportRows);
+    return winners;
+  });
 }
 
 function downloadInstaller(opts) {
@@ -650,8 +686,10 @@ function downloadInstaller(opts) {
     return Promise.reject(new Error('已有更新正在下载中'));
   }
 
-  var url = installerUrl(manifest, opts.mirror || DEFAULT_MIRROR);
-  if (!url) return Promise.reject(new Error('安装包地址无效'));
+  var candidates = buildInstallerCandidates(manifest, opts);
+  if (candidates.length === 0) {
+    return Promise.reject(new Error('安装包地址无效'));
+  }
   var fs = require('fs');
   var path = require('path');
   var dir = path.resolve(tempDir());
@@ -698,18 +736,53 @@ function downloadInstaller(opts) {
     return resolvedDest;
   }
 
+  function downloadFromEntry(entry) {
+    var probe = entry.probe;
+    var dl =
+      probe && probe.ranged && probe.total > 0 && probe.total <= MAX_INSTALLER_BYTES
+        ? downloadRanged(entry.url, probe.total, threads, common).catch(function () {
+            return downloadSingle(entry.url, common);
+          })
+        : downloadSingle(entry.url, common);
+    return dl.then(writeBuf);
+  }
+
+  function tryEntriesSequentially(entries, lastErr) {
+    if (!entries.length) {
+      return Promise.reject(lastErr || new Error('所有更新源均下载失败'));
+    }
+    var head = entries[0];
+    return downloadFromEntry(head).catch(function (err) {
+      return tryEntriesSequentially(entries.slice(1), err);
+    });
+  }
+
   activeDownloadArtifact = manifest.artifact + ':' + manifest.sha256;
-  activeDownloadPromise = probeRangeSupport(url, common)
-    .then(function (probe) {
-      if (probe.ranged && probe.total > 0 && probe.total <= MAX_INSTALLER_BYTES) {
-        return downloadRanged(url, probe.total, threads, common);
+  activeDownloadPromise = rankCandidatesBySpeed(candidates, {
+    agent: agent,
+    probeTimeout: opts.probeTimeout,
+  })
+    .then(function (winners) {
+      if (winners.length > 0) {
+        return tryEntriesSequentially(winners, null);
       }
-      return downloadSingle(url, common);
+      // 若所有源的 Range 探测均未通过（例如服务端拒绝 Range=0-0），退回逐个直接单线程尝试
+      return Promise.all(
+        candidates.map(function (c) {
+          return c.resolveUrl(agent).then(
+            function (url) {
+              return { name: c.name, url: url, probe: null };
+            },
+            function () {
+              return null;
+            },
+          );
+        }),
+      ).then(function (resolved) {
+        var list = resolved.filter(Boolean);
+        return tryEntriesSequentially(list, null);
+      });
     })
-    .catch(function () {
-      return downloadSingle(url, common);
-    })
-    .then(writeBuf)
     .finally(function () {
       activeDownloadPromise = null;
       activeDownloadArtifact = '';
@@ -802,10 +875,15 @@ function launchInstaller(exePath, installRoot) {
 
 module.exports = {
   DEFAULT_MIRROR: DEFAULT_MIRROR,
+  DEFAULT_GITHUB_MIRRORS: DEFAULT_GITHUB_MIRRORS,
+  OPENLIST_ORIGIN: OPENLIST_ORIGIN,
+  OPENLIST_SHARE_ROOT: OPENLIST_SHARE_ROOT,
   normalizeMirrorPrefix: normalizeMirrorPrefix,
+  resolveMirrorPool: resolveMirrorPool,
   joinMirrorUrl: joinMirrorUrl,
   manifestUrl: manifestUrl,
   installerUrl: installerUrl,
+  openlistGetDownloadUrl: openlistGetDownloadUrl,
   hasUpdate: hasUpdate,
   isIgnored: isIgnored,
   parseManifest: parseManifest,

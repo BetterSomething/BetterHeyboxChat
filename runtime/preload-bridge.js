@@ -153,6 +153,7 @@
   var pluginStore = require('./lib/plugin-store.js');
   var patchGuard = require('./lib/patch-guard.js');
   var selfUpdate = require('./lib/self-update.js');
+  var mirrorRace = require('./lib/mirror-race.js');
   var APP_DIR = path.join(__dirname, '..');
   var build = { version: 'dev', channel: 'dev', commit: 'unknown' };
   try {
@@ -250,6 +251,12 @@
       readUserFile: function (id, rel) {
         var buf = pluginStore.readUserFile(id, rel);
         return buf ? buf.toString('utf8') : null;
+      },
+      getSourceReport: function (opts) {
+        return mirrorRace.getSourceReport(opts || {});
+      },
+      probeSources: function (opts) {
+        return mirrorRace.probeAllSources(opts || {});
       },
     },
     patch: {

@@ -5,10 +5,10 @@
 'use strict';
 
 var fs = require('fs');
-var http = require('http');
 var https = require('https');
 var path = require('path');
 var pkg = require('./plugin-package.js');
+var mirrorRace = require('./mirror-race.js');
 
 var DEFAULT_BASE =
   'https://raw.githubusercontent.com/BetterSomething/BetterHeyboxChat-plugins/main/';
@@ -144,98 +144,17 @@ function mapLimit(items, limit, worker) {
   });
 }
 
-function defaultFetch(url, redirects) {
-  redirects = redirects || 0;
-  return new Promise(function (resolve, reject) {
-    var settled = false;
-    function doneResolve(val) {
-      if (settled) return;
-      settled = true;
-      resolve(val);
-    }
-    function doneReject(err) {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    }
-
-    var href = pkg.sanitizeHttpUrl(url);
-    if (!href) {
-      doneReject(new Error('非法下载地址'));
-      return;
-    }
-    var parsedUrl;
-    try {
-      parsedUrl = new URL(href);
-    } catch (err) {
-      doneReject(new Error('非法下载地址'));
-      return;
-    }
-
-    var isHttps = parsedUrl.protocol === 'https:';
-    var lib = isHttps ? https : http;
-    var reqOpts = { timeout: 20000 };
-    if (isHttps) reqOpts.agent = sharedHttpsAgent;
-
-    var req = lib.get(href, reqOpts, function (res) {
-      var loc = res.headers && res.headers.location;
-      if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
-        res.resume();
-        if (redirects >= 5) {
-          doneReject(new Error('重定向次数过多'));
-          return;
-        }
-        var nextUrl;
-        try {
-          nextUrl = new URL(loc, href);
-        } catch (err) {
-          doneReject(new Error('非法重定向地址'));
-          return;
-        }
-        if (isHttps && nextUrl.protocol === 'http:') {
-          doneReject(new Error('禁止 HTTPS 重定向降级为 HTTP'));
-          return;
-        }
-        if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
-          doneReject(new Error('非法重定向协议'));
-          return;
-        }
-        settled = true;
-        resolve(defaultFetch(nextUrl.toString(), redirects + 1));
-        return;
-      }
-      if (res.statusCode !== 200) {
-        res.resume();
-        doneReject(new Error('下载失败 HTTP ' + res.statusCode));
-        return;
-      }
-      var chunks = [];
-      var total = 0;
-      res.on('data', function (chunk) {
-        if (settled) return;
-        total += chunk.length;
-        if (total > MAX_FILE_BYTES) {
-          req.destroy();
-          doneReject(new Error('文件过大'));
-          return;
-        }
-        chunks.push(chunk);
-      });
-      res.on('error', function (err) {
-        doneReject(err);
-      });
-      res.on('end', function () {
-        if (settled) return;
-        doneResolve(Buffer.concat(chunks));
-      });
-    });
-    req.on('error', function (err) {
-      doneReject(err);
-    });
-    req.on('timeout', function () {
-      req.destroy();
-      doneReject(new Error('下载超时'));
-    });
+function defaultFetch(url, reqOpts) {
+  var href = pkg.sanitizeHttpUrl(url);
+  if (!href) {
+    return Promise.reject(new Error('非法下载地址'));
+  }
+  return mirrorRace.requestBuffer(href, {
+    maxBytes: MAX_FILE_BYTES,
+    timeout: 20000,
+    agent: sharedHttpsAgent,
+    userAgent: 'BetterHeyboxChat-plugin-registry',
+    onRequest: reqOpts && reqOpts.onRequest,
   });
 }
 
@@ -357,8 +276,8 @@ function inspectLocal(opts) {
   }
 }
 
-function fetchBufferFromBase(base, rel, fetchFn) {
-  return Promise.resolve(fetchFn(joinUrl(base, rel))).then(function (buf) {
+function fetchBufferFromBase(base, rel, fetchFn, reqOpts) {
+  return Promise.resolve(fetchFn(joinUrl(base, rel), reqOpts)).then(function (buf) {
     var isHtmlFile = /\.html?$/i.test(String(rel || ''));
     if (!isHtmlFile && looksLikeHtmlDocument(buf)) {
       throw new Error('加速源返回了 HTML 页面而非原始文件');
@@ -367,14 +286,74 @@ function fetchBufferFromBase(base, rel, fetchFn) {
   });
 }
 
-function fetchBufferWithFallback(candidates, rel, fetchFn) {
+function resolveAllCandidateBases(mirror, extraMirrors, includeDirect) {
+  var mirrors = mirrorRace.resolveMirrorPool(mirror, extraMirrors);
+  var out = [];
+  var seen = Object.create(null);
+  function addBase(b) {
+    if (b && !seen[b]) {
+      seen[b] = true;
+      out.push(b);
+    }
+  }
+  for (var i = 0; i < mirrors.length; i++) {
+    addBase(mirrors[i] + DEFAULT_BASE);
+  }
+  if (includeDirect !== false && !mirrorRace.isLoopbackMirror(mirror)) {
+    addBase(DEFAULT_BASE);
+  }
+  return out;
+}
+
+function fetchPluginFileFromOpenList(rel, opts, reqOpts) {
+  var sharePath = mirrorRace.OPENLIST_SHARE_ROOT + '/plugins/' + String(rel || '').replace(/^\/+/, '');
+  return mirrorRace
+    .openlistResolveAndFetch(
+      sharePath,
+      function (dlUrl) {
+        return defaultFetch(dlUrl, reqOpts);
+      },
+      {
+        openlistOrigin: opts && opts.openlistOrigin,
+        timeout: 8000,
+        agent: sharedHttpsAgent,
+        userAgent: 'BetterHeyboxChat-plugin-registry',
+        onRequest: reqOpts && reqOpts.onRequest,
+      },
+    )
+    .then(function (buf) {
+      var isHtmlFile = /\.html?$/i.test(String(rel || ''));
+      if (!isHtmlFile && looksLikeHtmlDocument(buf)) {
+        throw new Error('OpenList 返回了 HTML 页面而非原始文件');
+      }
+      return buf;
+    });
+}
+
+function fetchBufferWithFallback(candidates, rel, fetchFn, opts) {
   if (!candidates || !candidates.length) {
     return Promise.reject(new Error('加速源 URL 不合法'));
   }
   var lastErr = null;
   function attempt(idx) {
     if (idx >= candidates.length) {
+      if (opts && opts.fallbackOpenList) {
+        return fetchPluginFileFromOpenList(rel, opts).then(function (buf) {
+          return { buf: buf, base: 'openlist' };
+        });
+      }
       return Promise.reject(lastErr || new Error('下载失败'));
+    }
+    if (candidates[idx] === 'openlist') {
+      return fetchPluginFileFromOpenList(rel, opts).then(
+        function (buf) {
+          return { buf: buf, base: 'openlist' };
+        },
+        function (err) {
+          lastErr = err;
+          return attempt(idx + 1);
+        },
+      );
     }
     return fetchBufferFromBase(candidates[idx], rel, fetchFn).then(
       function (buf) {
@@ -389,11 +368,130 @@ function fetchBufferWithFallback(candidates, rel, fetchFn) {
   return attempt(0);
 }
 
+function racePluginFile(rel, opts) {
+  opts = opts || {};
+  var fetchFn = opts.fetch || defaultFetch;
+  var customFetch = !!opts.fetch;
+  var loopbackOnly = mirrorRace.isLoopbackMirror(opts.mirror) && !Array.isArray(opts.mirrors);
+  var bases = customFetch
+    ? resolveCandidateBases(opts.mirror)
+    : resolveAllCandidateBases(opts.mirror, opts.mirrors, opts.direct);
+  if (!bases.length && !opts.openlistOrigin) {
+    return Promise.reject(new Error('加速源 URL 不合法'));
+  }
+
+  var useOpenList =
+    !customFetch && opts.openlist !== false && (!loopbackOnly || !!opts.openlistOrigin);
+  var activeReqs = [];
+  function trackReq(req) {
+    if (req) activeReqs.push(req);
+  }
+  function abortAll() {
+    activeReqs.forEach(function (req) {
+      try {
+        req.destroy();
+      } catch (err) {}
+    });
+    activeReqs = [];
+  }
+
+  function baseSourceName(base) {
+    if (base === 'openlist') return 'openlist';
+    if (base === DEFAULT_BASE) return 'github-direct';
+    var idx = String(base || '').indexOf(DEFAULT_BASE);
+    if (idx > 0) return String(base).slice(0, idx);
+    return String(base || '');
+  }
+
+  var tasks = [];
+  var sourceRows = [];
+  if (useOpenList) {
+    tasks.push(function () {
+      var start = Date.now();
+      return fetchPluginFileFromOpenList(rel, opts, { onRequest: trackReq }).then(
+        function (buf) {
+          var extra = opts.validate ? opts.validate(buf) : { ok: true };
+          if (!extra || !extra.ok) {
+            throw new Error((extra && extra.error) || '内容校验失败');
+          }
+          var latencyMs = Math.max(1, Date.now() - start);
+          sourceRows.push({
+            name: 'openlist',
+            label: mirrorRace.sourceDisplayName('openlist'),
+            ok: true,
+            latencyMs: latencyMs,
+          });
+          return { ok: true, buf: buf, base: 'openlist', sourceName: 'openlist', latencyMs: latencyMs, extra: extra, bases: bases };
+        },
+        function (err) {
+          sourceRows.push({
+            name: 'openlist',
+            label: mirrorRace.sourceDisplayName('openlist'),
+            ok: false,
+            latencyMs: Math.max(1, Date.now() - start),
+            error: (err && err.message) || String(err),
+          });
+          throw err;
+        },
+      );
+    });
+  }
+  bases.forEach(function (base) {
+    var sName = baseSourceName(base);
+    tasks.push(function () {
+      var start = Date.now();
+      return fetchBufferFromBase(base, rel, fetchFn, { onRequest: trackReq }).then(
+        function (buf) {
+          var extra = opts.validate ? opts.validate(buf) : { ok: true };
+          if (!extra || !extra.ok) {
+            throw new Error((extra && extra.error) || '内容校验失败');
+          }
+          var latencyMs = Math.max(1, Date.now() - start);
+          sourceRows.push({
+            name: sName,
+            label: mirrorRace.sourceDisplayName(sName),
+            ok: true,
+            latencyMs: latencyMs,
+          });
+          return { ok: true, buf: buf, base: base, sourceName: sName, latencyMs: latencyMs, extra: extra, bases: bases };
+        },
+        function (err) {
+          sourceRows.push({
+            name: sName,
+            label: mirrorRace.sourceDisplayName(sName),
+            ok: false,
+            latencyMs: Math.max(1, Date.now() - start),
+            error: (err && err.message) || String(err),
+          });
+          throw err;
+        },
+      );
+    });
+  });
+
+  return mirrorRace
+    .raceFirst(
+      tasks,
+      function (res) {
+        return !!(res && res.ok);
+      },
+      { onAbortAll: abortAll },
+    )
+    .then(function (outcome) {
+      if (!customFetch) {
+        mirrorRace.recordRaceResult(
+          rel === 'registry.json' ? 'marketplace-registry' : 'marketplace-plugin',
+          outcome.winner ? outcome.winner.sourceName : '',
+          sourceRows,
+        );
+      }
+      if (outcome.winner) return outcome.winner;
+      throw outcome.lastErr || new Error('下载失败');
+    });
+}
+
 function fetchBuffer(opts, rel) {
-  var candidates = resolveCandidateBases(opts && opts.mirror);
-  if (!candidates.length) return Promise.reject(new Error('加速源 URL 不合法'));
-  var fetchFn = (opts && opts.fetch) || defaultFetch;
-  return fetchBufferWithFallback(candidates, rel, fetchFn).then(function (res) {
+  return racePluginFile(rel, opts).then(function (res) {
     return res.buf;
   });
 }
@@ -411,9 +509,19 @@ function fetchRegistry(opts) {
   if (wantsLocal(opts)) {
     return Promise.resolve(fetchLocalRegistry(opts.localRoot));
   }
-  return fetchBuffer(opts, 'registry.json')
-    .then(function (buf) {
+  return racePluginFile('registry.json', {
+    mirror: opts.mirror,
+    mirrors: opts.mirrors,
+    openlist: opts.openlist,
+    openlistOrigin: opts.openlistOrigin,
+    direct: opts.direct,
+    fetch: opts.fetch,
+    validate: function (buf) {
       return parseRegistry(Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf));
+    },
+  })
+    .then(function (hit) {
+      return hit.extra;
     })
     .catch(function (err) {
       return { ok: false, error: '无法拉取货架: ' + ((err && err.message) || err) };
@@ -429,23 +537,26 @@ function inspectRemote(opts) {
   if (!pkg.ID_RE.test(id)) {
     return Promise.resolve({ ok: false, error: '非法插件 id' });
   }
-  var candidates = resolveCandidateBases(opts.mirror);
-  if (!candidates.length) {
-    return Promise.resolve({ ok: false, error: '无法下载插件: 加速源 URL 不合法' });
-  }
   var fetchFn = opts.fetch || defaultFetch;
-  return fetchBufferWithFallback(candidates, id + '/manifest.json', fetchFn)
+  return racePluginFile(id + '/manifest.json', {
+    mirror: opts.mirror,
+    mirrors: opts.mirrors,
+    openlist: opts.openlist,
+    openlistOrigin: opts.openlistOrigin,
+    direct: opts.direct,
+    fetch: opts.fetch,
+    validate: function (buf) {
+      return pkg.parseManifest(Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf));
+    },
+  })
     .then(function (hit) {
       var manifestBuf = hit.buf;
+      var parsed = hit.extra;
       var preferredCandidates = [hit.base].concat(
-        candidates.filter(function (c) {
+        (hit.bases || []).filter(function (c) {
           return c !== hit.base;
         }),
       );
-      var parsed = pkg.parseManifest(
-        Buffer.isBuffer(manifestBuf) ? manifestBuf.toString('utf8') : String(manifestBuf),
-      );
-      if (!parsed.ok) return parsed;
       if (parsed.manifest.id !== id) {
         return { ok: false, error: 'manifest id 与目录不一致' };
       }
@@ -459,12 +570,14 @@ function inspectRemote(opts) {
       var pending = rels.filter(function (rel) {
         return rel !== 'manifest.json';
       });
+      var fallbackOpenList = !opts.fetch && opts.openlist !== false && hit.base !== 'openlist';
       return mapLimit(pending, FILE_CONCURRENCY, function (rel) {
-        return fetchBufferWithFallback(preferredCandidates, id + '/' + rel, fetchFn).then(
-          function (fileHit) {
-            return { rel: rel, buf: fileHit.buf };
-          },
-        );
+        return fetchBufferWithFallback(preferredCandidates, id + '/' + rel, fetchFn, {
+          openlistOrigin: opts.openlistOrigin,
+          fallbackOpenList: fallbackOpenList,
+        }).then(function (fileHit) {
+          return { rel: rel, buf: fileHit.buf };
+        });
       }).then(function (files) {
         var map = { 'manifest.json': manifestBuf };
         var total = manifestBuf.length;
@@ -495,6 +608,7 @@ module.exports = {
   GITHUB_WEB_BASE: GITHUB_WEB_BASE,
   resolveBase: resolveBase,
   resolveCandidateBases: resolveCandidateBases,
+  resolveAllCandidateBases: resolveAllCandidateBases,
   joinUrl: joinUrl,
   parseRegistry: parseRegistry,
   collectRemoteRelPaths: collectRemoteRelPaths,

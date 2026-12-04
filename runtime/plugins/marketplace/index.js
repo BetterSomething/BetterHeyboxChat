@@ -298,11 +298,11 @@
 
   function loadSettings() {
     var ns = getNs();
-    if (!ns) return Promise.resolve({ mirror: DEFAULT_MIRROR, localDebug: false, localRoot: '' });
+    if (!ns) return Promise.resolve({ mirror: '', localDebug: false, localRoot: '' });
     return ns.get(STORAGE_KEY).then(function (saved) {
       saved = saved && typeof saved === 'object' ? saved : {};
       return {
-        mirror: typeof saved.mirror === 'string' && saved.mirror.trim() ? saved.mirror.trim() : DEFAULT_MIRROR,
+        mirror: typeof saved.mirror === 'string' ? saved.mirror.trim() : '',
         localDebug: !!saved.localDebug,
         localRoot: typeof saved.localRoot === 'string' ? saved.localRoot.trim() : '',
       };
@@ -313,7 +313,7 @@
     var ns = getNs();
     if (!ns) return Promise.resolve();
     return ns.set(STORAGE_KEY, {
-      mirror: (settings.mirror || '').trim() || DEFAULT_MIRROR,
+      mirror: (settings.mirror || '').trim(),
       localDebug: !!settings.localDebug,
       localRoot: (settings.localRoot || '').trim(),
     });
@@ -353,10 +353,12 @@
           catalogSelected: {},
           userPlugins: [],
           catalog: [],
-          mirror: DEFAULT_MIRROR,
+          mirror: '',
           localDebug: false,
           localRoot: '',
           loadingCatalog: false,
+          sourceReport: null,
+          probingSources: false,
           progress: null,
           searchQuery: '',
           filterMode: 'all',
@@ -375,7 +377,7 @@
           pendingBatchMode = null;
         }
         loadSettings().then(function (settings) {
-          self.mirror = settings.mirror || DEFAULT_MIRROR;
+          self.mirror = settings.mirror || '';
           self.localDebug = !!settings.localDebug;
           self.localRoot = settings.localRoot || '';
           self.refreshCatalog();
@@ -594,6 +596,7 @@
           )
             .then(function (result) {
               self.loadingCatalog = false;
+              self.syncSourceReport();
               if (!result || !result.ok) {
                 self.catalog = [];
                 self.emitCatalogSync();
@@ -624,6 +627,7 @@
             })
             .catch(function (err) {
               self.loadingCatalog = false;
+              self.syncSourceReport();
               self.catalog = [];
               self.emitCatalogSync();
               self.clearProgress('');
@@ -636,8 +640,57 @@
         setFilterMode: function (mode) {
           this.filterMode = mode === 'uninstalled' || mode === 'updatable' ? mode : 'all';
         },
+        syncSourceReport: function () {
+          var api = pluginsApi();
+          if (api && typeof api.getSourceReport === 'function') {
+            this.sourceReport = api.getSourceReport({ mirror: this.mirror });
+          }
+        },
+        needsFullSourceProbe: function (report) {
+          if (!report || !Array.isArray(report.results) || !report.results.length) {
+            return true;
+          }
+          if (report.scope !== 'probe') {
+            return true;
+          }
+          if (report.hasAllSources === false) {
+            return true;
+          }
+          var expected = Number(report.expectedCount) || 7;
+          return report.results.length < expected;
+        },
+        onProbeSources: function () {
+          var self = this;
+          var api = pluginsApi();
+          if (this.probingSources) return;
+          if (!api || typeof api.probeSources !== 'function') {
+            this.error = '测速接口未就绪，请重启或重装客户端后再试';
+            return;
+          }
+          this.probingSources = true;
+          Promise.resolve(api.probeSources({ mirror: this.mirror }))
+            .then(function (report) {
+              self.probingSources = false;
+              if (report && report.results) {
+                self.sourceReport = report;
+              } else {
+                self.syncSourceReport();
+              }
+            })
+            .catch(function (err) {
+              self.probingSources = false;
+              self.error = (err && err.message) || '多源测速失败';
+              self.syncSourceReport();
+            });
+        },
         toggleSourceDrawer: function () {
           this.sourceDrawerOpen = !this.sourceDrawerOpen;
+          if (this.sourceDrawerOpen) {
+            this.syncSourceReport();
+            if (this.needsFullSourceProbe(this.sourceReport)) {
+              this.onProbeSources();
+            }
+          }
         },
         setBatchMode: function (on) {
           this.batchMode = !!on;
@@ -652,8 +705,8 @@
           this.mirror = e && e.target ? e.target.value : '';
         },
         onSaveMirror: function () {
-          this.mirror = sanitize(this.mirror, 300) || DEFAULT_MIRROR;
-          this.persistSettings('已保存加速源');
+          this.mirror = sanitize(this.mirror, 300);
+          this.persistSettings(this.mirror ? '已保存自定义附加加速源' : '已切换为纯自动多源优选');
         },
         onToggleLocalDebug: function () {
           this.localDebug = !this.localDebug;
@@ -1106,15 +1159,28 @@
         var children = [toolbar];
 
         if (this.sourceDrawerOpen) {
+          var report = this.sourceReport || {};
+          var reportResults = Array.isArray(report.results) ? report.results : [];
+          var winnerItem = reportResults.find(function (item) {
+            return report.winner && item.name === report.winner && item.ok;
+          });
+          var winnerSummary = this.probingSources
+            ? '正在并发测速中…'
+            : report.winnerLabel
+              ? '当前自动选优：' +
+                report.winnerLabel +
+                (winnerItem && winnerItem.latencyMs ? ' · ' + winnerItem.latencyMs + 'ms' : '')
+              : '尚未测速（点击右侧按钮开始）';
+
           children.push(
             h('div', { class: 'bhc-drawer' }, [
               h('div', { class: 'bhc-drawer-row' }, [
                 h('div', [
-                  h('div', { class: 'bhc-drawer-label' }, '加速源前缀'),
+                  h('div', { class: 'bhc-drawer-label' }, '自定义附加加速源（可选）'),
                   h(
                     'div',
                     { class: 'bhc-drawer-sub' },
-                    '连 GitHub 慢或连不上时走这个加速源；留空时会使用默认源',
+                    '留空时自动并发测速优选 BHC 主站和 GitHub 镜像源, 填写后将额外加入候选池',
                   ),
                 ]),
                 h('div', { class: 'bhc-drawer-controls' }, [
@@ -1122,7 +1188,7 @@
                     class: 'bhc-input bhc-drawer-input',
                     attrs: {
                       type: 'text',
-                      placeholder: 'https://gh.qmqaq.top/',
+                      placeholder: '例如 https://gh-proxy.com/（可留空）',
                       value: this.mirror,
                     },
                     domProps: { value: this.mirror },
@@ -1139,6 +1205,47 @@
                   ),
                 ]),
               ]),
+              h('div', { class: 'bhc-drawer-row bhc-drawer-divider' }, [
+                h('div', [
+                  h('div', { class: 'bhc-drawer-label' }, '多源测速状态'),
+                  h('div', { class: 'bhc-drawer-sub' }, winnerSummary),
+                ]),
+                h(
+                  'button',
+                  {
+                    class: 'btn btn-sm btn-secondary',
+                    attrs: { type: 'button', disabled: this.probingSources ? 'disabled' : undefined },
+                    on: { click: this.onProbeSources },
+                  },
+                  this.probingSources ? '测速中…' : '立即测速',
+                ),
+              ]),
+              reportResults.length
+                ? h(
+                    'div',
+                    { class: 'bhc-source-list' },
+                    reportResults.map(function (item) {
+                      var isWinner = report.winner && item.name === report.winner && item.ok;
+                      var cls = {
+                        'bhc-source-chip': true,
+                        'is-winner': !!isWinner,
+                        'is-ok': !!item.ok && !isWinner,
+                        'is-fail': !item.ok,
+                      };
+                      var text = item.ok
+                        ? (item.label || item.name) + ' · ' + item.latencyMs + 'ms' + (isWinner ? '（已选优）' : '')
+                        : (item.label || item.name) + ' · 不可达';
+                      return h(
+                        'span',
+                        {
+                          class: cls,
+                          attrs: { title: item.error || item.name || '' },
+                        },
+                        text,
+                      );
+                    }),
+                  )
+                : null,
               h('div', { class: 'bhc-drawer-row bhc-drawer-divider' }, [
                 h('div', [
                   h('div', { class: 'bhc-drawer-label' }, '本地插件仓调试（开发者用）'),
@@ -1600,6 +1707,13 @@
         '.betterheyboxchat-setting-block .bhc-drawer-sub{font-size:12px;color:var(--text-3,#80848e);margin-top:2px}',
         'html[theme=light] .betterheyboxchat-setting-block .bhc-drawer-label,body[theme=light] .betterheyboxchat-setting-block .bhc-drawer-label{color:var(--text-1,#1e2124)}',
         'html[theme=light] .betterheyboxchat-setting-block .bhc-drawer-sub,body[theme=light] .betterheyboxchat-setting-block .bhc-drawer-sub{color:var(--text-3,#6d717a)}',
+        '.betterheyboxchat-setting-block .bhc-source-list{display:flex;flex-wrap:wrap;gap:6px}',
+        '.betterheyboxchat-setting-block .bhc-source-chip{display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:600;border:1px solid var(--border-1,rgba(255,255,255,.1));background:var(--fill-card,#313338);color:var(--text-2,#b5bac1)}',
+        '.betterheyboxchat-setting-block .bhc-source-chip.is-winner{background:rgba(36,128,70,.2);border-color:rgba(125,217,94,.45);color:var(--brand-text,#7dd95e)}',
+        '.betterheyboxchat-setting-block .bhc-source-chip.is-fail{opacity:.65;color:#f28b82}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-source-chip,body[theme=light] .betterheyboxchat-setting-block .bhc-source-chip{background:#fff;border-color:rgba(0,0,0,.1);color:#4e5058}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-source-chip.is-winner,body[theme=light] .betterheyboxchat-setting-block .bhc-source-chip.is-winner{background:rgba(36,128,70,.12);border-color:rgba(28,124,62,.35);color:#1c7c3e}',
+        'html[theme=light] .betterheyboxchat-setting-block .bhc-source-chip.is-fail,body[theme=light] .betterheyboxchat-setting-block .bhc-source-chip.is-fail{color:#c5221f}',
         '.betterheyboxchat-setting-block .bhc-switch{width:34px;height:20px;border-radius:999px;background:var(--fill-button,#43464d);position:relative;cursor:pointer;flex-shrink:0;transition:background .18s;border:none;padding:0}',
         '.betterheyboxchat-setting-block .bhc-switch::after{content:"";position:absolute;width:14px;height:14px;border-radius:50%;top:3px;left:3px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.28);transition:transform .18s}',
         '.betterheyboxchat-setting-block .bhc-switch.on{background:var(--brand-fill,#248046)}',

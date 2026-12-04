@@ -566,8 +566,7 @@
 
   function loadUpdateMirror() {
     return storageApi.ns('marketplace').get('settings').then(function (saved) {
-      var mirror = saved && typeof saved.mirror === 'string' ? saved.mirror.trim() : '';
-      return mirror || 'https://gh.qmqaq.top/';
+      return saved && typeof saved.mirror === 'string' ? saved.mirror.trim() : '';
     });
   }
 
@@ -969,6 +968,18 @@
         } catch (err) {
           return '';
         }
+      },
+      getSourceReport: function (opts) {
+        var api = window.bhchatPreload && window.bhchatPreload.plugins;
+        if (!api || typeof api.getSourceReport !== 'function') return null;
+        try {
+          return api.getSourceReport(opts || {});
+        } catch (err) {
+          return null;
+        }
+      },
+      probeSources: function (opts) {
+        return callPluginStore('probeSources', opts || {});
       },
     },
 
