@@ -378,6 +378,11 @@
         return ipcRenderer.invoke('bhchat:perf-memory');
       },
     },
+    tts: {
+      edgeSpeak: function (opts) {
+        return ipcRenderer.invoke('bhchat:tts-edge-speak', opts || {});
+      },
+    },
   };
 
   console.log('[BetterHeyboxChat] preload bridge loaded');

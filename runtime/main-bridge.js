@@ -12,6 +12,7 @@ const path = require('path');
 const patchGuard = require('./lib/patch-guard.js');
 const guestPolicy = require('./lib/guest-policy.js');
 const perfPolicy = require('./lib/perf-policy.js');
+const edgeTts = require('./lib/edge-tts.js');
 const guestWatches = new Map();
 
 const FLAG_PATH = path.join(__dirname, 'devtools.disabled');
@@ -383,6 +384,18 @@ function patchElectron(mod) {
       if (!config.enabled) return { ok: false, error: 'disabled', trimmed: 0 };
       const pids = perfPolicy.collectAppPids(mod, event && event.sender);
       return perfPolicy.emptyWorkingSet(pids);
+    });
+    mod.ipcMain.handle('bhchat:tts-edge-speak', async (event, opts) => {
+      if (!isTrustedMainFrame(event)) return { ok: false, error: 'untrusted sender' };
+      const text = String((opts && opts.text) || '').trim();
+      if (!text) return { ok: false, error: 'empty text' };
+      if (text.length > 1000) return { ok: false, error: 'text too long' };
+      return edgeTts.synthesize({
+        text: text,
+        voice: opts && opts.voice,
+        rate: opts && opts.rate,
+        timeoutMs: opts && opts.timeoutMs,
+      });
     });
   }
 }

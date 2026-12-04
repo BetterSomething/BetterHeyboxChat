@@ -943,6 +943,23 @@ async function testPerfPolicy() {
   assertStrict.deepEqual(disabled.switches, []);
 }
 
+async function testEdgeTts() {
+  const edgeTts = require('../runtime/lib/edge-tts.js');
+  const token = edgeTts.genSecMsGecV2(1700000000);
+  assert(/^[0-9A-F]{16}-[0-9A-F]{64}$/.test(token), 'Sec-MS-GEC v2 格式应为 16-64 位十六进制');
+  assert(edgeTts.formatRate(1) === '+0%', 'rate=1 应为 +0%');
+  assert(edgeTts.formatRate(1.5) === '+50%', 'rate=1.5 应为 +50%');
+  assert(edgeTts.formatRate(0.5) === '-50%', 'rate=0.5 应为 -50%');
+  assert(edgeTts.formatRate(3) === '+100%', 'rate=3 应限制为 +100%');
+  assert(edgeTts.escapeXml('a & <b "c">') === 'a &amp; &lt;b &quot;c&quot;&gt;', 'XML 转义正确');
+  const ssml = edgeTts.buildSsml('hello & <world>', 'zh-CN-YunxiNeural', 1.25);
+  assert(ssml.includes('name="zh-CN-YunxiNeural"'), 'SSML 应包含指定音色');
+  assert(ssml.includes('rate="+25%"'), 'SSML 应包含正确语速');
+  assert(ssml.includes('hello &amp; &lt;world&gt;'), 'SSML 文本应被转义');
+  const emptyRes = await edgeTts.synthesize({ text: '   ' });
+  assert(emptyRes.ok === false, '空文本应返回 ok=false');
+}
+
 const steps = [
   ['versioning', testVersioning],
   ['self-update-compare', testSelfUpdateCompare],
@@ -959,6 +976,7 @@ const steps = [
   ['spotlight-onboard', testSpotlightOnboard],
   ['update-dialog-patch', testUpdateDialogPatch],
   ['perf-policy', testPerfPolicy],
+  ['edge-tts', testEdgeTts],
 ];
 
 let failed = 0;
