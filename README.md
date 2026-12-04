@@ -13,6 +13,10 @@
 
 支持黑盒语音 **1.56.0 及以上** | 用户交流群：`1085416242`
 
+<br>
+
+<img src="docs/images/hero-overview.webp" alt="BetterHeyboxChat 总览" width="100%">
+
 </div>
 
 ---
@@ -23,6 +27,8 @@
 - **社区插件支持**：内置**插件市场**，支持从 [官方插件仓库](https://github.com/BetterSomething/BetterHeyboxChat-plugins) 一键安装插件，或本地导入 zip / 文件夹
 - **无感状态恢复**：安装时若黑盒语音正在运行，因安装 / 重装 / 自更新触发客户端自动重启时，会尝试自动恢复上次所在的房间与语音频道
 - **图形 & 命令行双支持**：提供 Rust 编写的独立 GUI 安装器，也支持面向开发者的 CLI 命令行补丁工具，插件市场中还有面向 Agent 的 MCP 工具
+
+![BetterHeyboxChat 六大核心能力全景一览](docs/images/features-overview.webp)
 
 ---
 
@@ -123,7 +129,8 @@ BetterHeyboxChat/
 ├── installer/             # Rust 图形化安装器 (bhchat-installer)
 ├── packages/loader/       # TypeScript 命令行补丁器 (bhchat)
 ├── runtime/               # 注入客户端的运行时与内置插件市场
-├── docs/                  # 对外开发与架构文档
+├── docs/                  # 对外开发文档、架构说明与展示图片
+│   └── images/            # README 概览宣传图
 └── scripts/               # 构建、版本解析与测试脚本
 ```
 
