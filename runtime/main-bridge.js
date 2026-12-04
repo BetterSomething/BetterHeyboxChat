@@ -19,6 +19,12 @@ const FLAG_PATH = path.join(__dirname, 'devtools.disabled');
 const APP_DIR = path.join(__dirname, '..');
 
 try {
+  perfPolicy.installPriorityWorkerGuard();
+} catch (err) {
+  console.warn('[BetterHeyboxChat] install priority worker guard failed:', err);
+}
+
+try {
   const ensured = patchGuard.ensurePatches(APP_DIR);
   if (ensured && ensured.repaired && ensured.repaired.length) {
     console.log('[BetterHeyboxChat] repaired patches:', ensured.repaired.join(', '));
@@ -160,7 +166,9 @@ function patchElectron(mod) {
   if (!mod || !mod.app || mod.app.__bhchat_dt) return;
 
   try {
-    perfPolicy.applyCommandLine(mod.app, perfPolicy.effectiveConfig());
+    const perfCfg = perfPolicy.effectiveConfig();
+    perfPolicy.applyCommandLine(mod.app, perfCfg);
+    perfPolicy.initPriorityReplacement(mod.app, perfCfg);
   } catch (err) {
     console.warn('[BetterHeyboxChat] apply perf switches failed:', err);
   }
@@ -384,6 +392,10 @@ function patchElectron(mod) {
       if (!config.enabled) return { ok: false, error: 'disabled', trimmed: 0 };
       const pids = perfPolicy.collectAppPids(mod, event && event.sender);
       return perfPolicy.emptyWorkingSet(pids);
+    });
+    mod.ipcMain.handle('bhchat:perf-boost-capture', async (event, opts) => {
+      if (!isTrustedMainFrame(event)) return { ok: false, error: 'untrusted sender', boosted: 0 };
+      return perfPolicy.boostCaptureThread(mod, opts || {});
     });
     mod.ipcMain.handle('bhchat:tts-edge-speak', async (event, opts) => {
       if (!isTrustedMainFrame(event)) return { ok: false, error: 'untrusted sender' };

@@ -460,6 +460,8 @@ function testMarketplaceLayout() {
   assert(!source.includes("dialog.mode === 'restart'"), '插件市场不应保留重复的重启确认弹窗');
   assert(source.includes("filterMode: 'all'"), '插件市场应提供筛选状态');
   assert(source.includes('sourceDrawerOpen: false'), '源与本地调试抽屉应默认收起');
+  assert(source.includes("report.scope !== 'probe'"), '非 probe 来源应触发自动全量测速');
+  assert(source.includes('report.hasAllSources === false'), '未包含全部源时应触发自动全量测速');
   assert(source.includes('batchMode: false'), '多选批量模式应默认关闭');
   assert(source.includes("'data-tour': 'market-list'"), '货架列表应包含聚光灯锚点');
   assert(source.includes("'data-tour': 'batch-install-btn'"), '批量安装按钮应包含聚光灯锚点');
@@ -836,12 +838,13 @@ async function testPerfPolicy() {
   assertStrict.equal(missingLookup.ok, false);
   assertStrict.equal(missingLookup.error, 'native-not-found');
 
-  // 2) Native fast path invokes setProcessWorkingSet('HeyboxChat.exe', -1, -1) and finishes < 50ms
+  // 2) PID-capable native fast path invokes emptyWorkingSet(pids) and finishes < 50ms
   const nativeCalls = [];
   const nativeRes = await perfPolicy.emptyWorkingSet([1001, 1002], {
     nativeHelper: {
-      setProcessWorkingSet(name, min, max) {
-        nativeCalls.push([name, min, max]);
+      emptyWorkingSet(pids) {
+        nativeCalls.push(pids.slice());
+        return pids.length;
       },
     },
   });
@@ -849,12 +852,41 @@ async function testPerfPolicy() {
   assertStrict.equal(nativeRes.method, 'native');
   assertStrict.equal(nativeRes.trimmed, 2);
   assertStrict.ok(nativeRes.durationMs < 50, `Expected < 50ms, got ${nativeRes.durationMs}`);
-  assertStrict.deepEqual(nativeCalls, [['HeyboxChat.exe', -1, -1]]);
+  assertStrict.deepEqual(nativeCalls, [[1001, 1002]]);
+
+  // 2b) Name-only setProcessWorkingSet (e.g. get_endpoint_info.node) must be bypassed so GPU/Utility aren't trimmed
+  perfPolicy.resetRuntimeStateForTest();
+  let nameOnlyCalled = false;
+  const spawnedForNameOnly = [];
+  const nameOnlyFallbackRes = await perfPolicy.emptyWorkingSet([1001, 1002], {
+    nativeHelper: {
+      setProcessWorkingSet() {
+        nameOnlyCalled = true;
+      },
+    },
+    spawnFn(cmd, args) {
+      spawnedForNameOnly.push({ cmd, args });
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.kill = () => {};
+      process.nextTick(() => {
+        child.stdout.emit('data', Buffer.from('2\n'));
+        child.emit('close', 0);
+      });
+      return child;
+    },
+  });
+  assertStrict.equal(nameOnlyCalled, false, 'Name-only setProcessWorkingSet must not be invoked');
+  assertStrict.equal(nameOnlyFallbackRes.ok, true);
+  assertStrict.equal(nameOnlyFallbackRes.method, 'powershell');
+  assertStrict.equal(nameOnlyFallbackRes.trimmed, 2);
+  assertStrict.equal(spawnedForNameOnly.length, 1);
+  assertStrict.ok(spawnedForNameOnly[0].args.join(' ').includes('@(1001,1002)'));
 
   // 3) Rate limit prevents immediate repeat trim
   const skippedRes = await perfPolicy.emptyWorkingSet([1001, 1002], {
     nativeHelper: {
-      setProcessWorkingSet() {
+      emptyWorkingSet() {
         throw new Error('should-not-run-under-rate-limit');
       },
     },
@@ -878,7 +910,7 @@ async function testPerfPolicy() {
   };
   const fallbackRes = await perfPolicy.emptyWorkingSet([2001, 2002], {
     nativeHelper: {
-      setProcessWorkingSet() {
+      emptyWorkingSet() {
         throw new Error('simulated-native-failure');
       },
     },
@@ -941,6 +973,98 @@ async function testPerfPolicy() {
   const disabled = runApply({ enabled: false, mode: 'C' });
   assertStrict.equal(disabled.res.applied, false);
   assertStrict.deepEqual(disabled.switches, []);
+
+  // 8) Priority worker guard intercepts official ps1 scripts and passes through others
+  perfPolicy.resetRuntimeStateForTest();
+  let passthroughCount = 0;
+  let guardEnabled = true;
+  const fakeChildProc = {
+    spawn(cmd, args) {
+      passthroughCount += 1;
+      return { cmd, args, passthrough: true };
+    },
+  };
+  perfPolicy.installPriorityWorkerGuard({
+    childProcessModule: fakeChildProc,
+    getConfig: () => ({ enabled: guardEnabled, mode: 'A', replacePriorityWorkers: true }),
+  });
+
+  const dummyGpu = fakeChildProc.spawn('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-File', 'D:\\HeyboxChat\\app\\gpu-process-priority.ps1', '-RootPid', '1234',
+  ]);
+  assertStrict.equal(passthroughCount, 0, 'gpu-process-priority.ps1 should be intercepted');
+  assertStrict.equal(dummyGpu.pid, 0);
+  const exitPromise = new Promise((resolve) => dummyGpu.once('exit', (code) => resolve(code)));
+  assertStrict.equal(await exitPromise, 0);
+
+  const dummyCap = fakeChildProc.spawn('powershell.exe', [
+    '-NoLogo', '-File', 'D:\\HeyboxChat\\app\\capture-thread-priority.ps1',
+    '-ThreadName', 'desktopCaptureThread,customCap', '-Level', 'highest',
+  ]);
+  assertStrict.equal(passthroughCount, 0, 'capture-thread-priority.ps1 should be intercepted');
+  assertStrict.equal(dummyCap.pid, 0);
+
+  const normalSpawn = fakeChildProc.spawn('git.exe', ['status']);
+  assertStrict.equal(passthroughCount, 1, 'unrelated commands should pass through');
+  assertStrict.equal(normalSpawn.passthrough, true);
+
+  guardEnabled = false;
+  const unguarded = fakeChildProc.spawn('powershell.exe', ['-File', 'gpu-process-priority.ps1']);
+  assertStrict.equal(passthroughCount, 2, 'disabled config should not intercept ps1');
+  assertStrict.equal(unguarded.passthrough, true);
+
+  // 9) Event-driven GPU priority + capture thread boost one-shot execution
+  perfPolicy.resetRuntimeStateForTest();
+  const gpuSpawnCalls = [];
+  const gpuMockSpawn = (cmd, args) => {
+    gpuSpawnCalls.push({ cmd, args });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.kill = () => {};
+    process.nextTick(() => {
+      child.stdout.emit('data', Buffer.from('2\n'));
+      child.emit('close', 0);
+    });
+    return child;
+  };
+  const gpuRes = await perfPolicy.applyGpuPriorityOnce([3001, 3002], { spawnFn: gpuMockSpawn });
+  assertStrict.equal(gpuRes.ok, true);
+  assertStrict.equal(gpuRes.applied, 2);
+  assertStrict.equal(gpuSpawnCalls.length, 1);
+  // Repeat call for same PIDs is deduped
+  const gpuDedup = await perfPolicy.applyGpuPriorityOnce([3001, 3002], { spawnFn: gpuMockSpawn });
+  assertStrict.equal(gpuDedup.skipped, 'already-applied');
+  assertStrict.equal(gpuSpawnCalls.length, 1);
+
+  const capSpawnCalls = [];
+  const capMockSpawn = (cmd, args) => {
+    capSpawnCalls.push({ cmd, args });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.kill = () => {};
+    process.nextTick(() => {
+      child.stdout.emit('data', Buffer.from('1\n'));
+      child.emit('close', 0);
+    });
+    return child;
+  };
+  const capRes = await perfPolicy.boostCaptureThread(
+    { app: { getAppMetrics: () => [{ pid: 4001, type: 'Browser' }] } },
+    { force: true, delayMs: 0, retryDelayMs: 0, spawnFn: capMockSpawn },
+  );
+  assertStrict.equal(capRes.ok, true);
+  assertStrict.equal(capRes.boosted, 1);
+  assertStrict.equal(capSpawnCalls.length, 1);
+  assertStrict.ok(capSpawnCalls[0].args.join(' ').includes('desktopCaptureThread'));
+
+  // 10) needsRestart tracks replacePriorityWorkers changes
+  perfPolicy.applyCommandLine(
+    { commandLine: { appendSwitch: () => {} } },
+    { enabled: true, mode: 'A', replacePriorityWorkers: true },
+  );
+  assertStrict.equal(perfPolicy.needsRestart({ enabled: true, mode: 'A', replacePriorityWorkers: true }), false);
+  assertStrict.equal(perfPolicy.needsRestart({ enabled: true, mode: 'A', replacePriorityWorkers: false }), true);
 }
 
 async function testEdgeTts() {

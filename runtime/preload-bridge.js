@@ -374,6 +374,9 @@
       trimWorkingSet: function () {
         return ipcRenderer.invoke('bhchat:perf-trim');
       },
+      boostCaptureThread: function (opts) {
+        return ipcRenderer.invoke('bhchat:perf-boost-capture', opts || {});
+      },
       getMemory: function () {
         return ipcRenderer.invoke('bhchat:perf-memory');
       },

@@ -2886,8 +2886,28 @@
     processChunk(chunks[j]);
   }
 
-  // 3) 主包会覆盖 push — 持续重新 hook（懒加载 chunk 仍需要）
-  setInterval(installPushHook, 500);
+  // 3) 主包会覆盖 push — 启动期 500ms 检查，主包就绪且已包好后退避到 5000ms 低频兜底
+  var pushHookTimer = null;
+  var pushHookIntervalMs = 500;
+  function schedulePushHookTimer(ms) {
+    if (pushHookTimer && pushHookIntervalMs === ms) return;
+    if (pushHookTimer) clearInterval(pushHookTimer);
+    pushHookIntervalMs = ms;
+    pushHookTimer = setInterval(function () {
+      installPushHook();
+      var chunksNow = self.webpackChunkheybox_chat;
+      if (
+        pushHookIntervalMs < 5000 &&
+        window.__bhchat_require__ &&
+        chunksNow &&
+        chunksNow.push &&
+        chunksNow.push.__bhchat_wrapped
+      ) {
+        schedulePushHookTimer(5000);
+      }
+    }, ms);
+  }
+  schedulePushHookTimer(500);
 
   // 4) 主包就绪后通过 bootstrap chunk 直接 patch 设置菜单与组件
   function scheduleBootstrap() {
@@ -2934,7 +2954,10 @@
     if (fallbackVm && (!fallbackHost || !document.body || !document.body.contains(fallbackHost))) {
       cleanupSettingsFallback();
     }
-    var root = document.querySelector('.cpt-layout-config-content');
+    var configRoots =
+      document.getElementsByClassName ? document.getElementsByClassName('cpt-layout-config-content') : null;
+    if (configRoots && configRoots.length === 0) return;
+    var root = configRoots ? configRoots[0] : document.querySelector('.cpt-layout-config-content');
     if (!root) return;
     var active = root.querySelector('.left-side .row.active span');
     if (!active || (active.textContent || '').trim() !== MENU_LABEL) {
@@ -2963,7 +2986,39 @@
     }
   }
 
-  setInterval(mountSettingsFallback, 400);
+  var domCheckTimer = 0;
+  function scheduleDomFallbackChecks() {
+    if (domCheckTimer) return;
+    domCheckTimer = setTimeout(function () {
+      domCheckTimer = 0;
+      try {
+        mountSettingsFallback();
+      } catch (err) {}
+      try {
+        if (window.__bhchat_unlockOfficialUpdateDialog) {
+          window.__bhchat_unlockOfficialUpdateDialog();
+        }
+      } catch (err2) {}
+    }, 120);
+  }
+
+  function startDomFallbackObserver() {
+    if (typeof MutationObserver === 'function') {
+      var root = document.documentElement || document.body;
+      if (root) {
+        var observer = new MutationObserver(scheduleDomFallbackChecks);
+        observer.observe(root, { childList: true, subtree: true });
+        return;
+      }
+    }
+    setInterval(scheduleDomFallbackChecks, 2000);
+  }
+
+  if (typeof MutationObserver === 'function' && !document.documentElement) {
+    document.addEventListener('DOMContentLoaded', startDomFallbackObserver, { once: true });
+  } else {
+    startDomFallbackObserver();
+  }
 
   function injectUpdateDialogStyles() {
     injectNativeStyles();
@@ -3158,29 +3213,19 @@
 
     function scan() {
       try {
+        if (document.getElementsByClassName) {
+          var dialogs = document.getElementsByClassName('cpt-update-dialog');
+          if (!dialogs || !dialogs.length) return;
+          for (var i = 0; i < dialogs.length; i++) {
+            unlockOfficialUpdateDialogEl(dialogs[i]);
+          }
+          return;
+        }
         unlockOfficialUpdateDialogs(document);
       } catch (err) {}
     }
 
-    if (typeof MutationObserver === 'function') {
-      var root = document.documentElement || document.body;
-      if (root) {
-        var observer = new MutationObserver(function (records) {
-          for (var i = 0; i < records.length; i++) {
-            var added = records[i].addedNodes;
-            for (var j = 0; j < added.length; j++) {
-              var node = added[j];
-              if (!node || node.nodeType !== 1) continue;
-              unlockOfficialUpdateDialogs(node);
-            }
-          }
-        });
-        observer.observe(root, { childList: true, subtree: true });
-      }
-    }
-
     scan();
-    setInterval(scan, 1000);
     window.__bhchat_unlockOfficialUpdateDialog = scan;
   }
 
