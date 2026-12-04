@@ -109,7 +109,8 @@ pnpm test
 | [插件开发指南](docs/09-plugin-dev.md) | 环境前提、从零编写最小插件与常见开发套路 |
 | [BHChat API 参考](docs/08-plugin-api.md) | 运行时暴露的全局 API、样式类与面板注册接口 |
 | [系统架构说明](docs/04-architecture.md) | 入口补丁、运行时注入与插件加载流程 |
-| [官方插件仓库](https://github.com/BetterSomething/BetterHeyboxChat-plugins) | 官方及社区插件货架与投稿指南 |
+| [AI 插件开发 Skill](bhc-plugin-dev-skill/SKILL.md) | 给 Claude / Codex / Cursor 等 Agent 用的插件开发规范与 API 速查 |
+| [官方插件仓库](https://github.com/BetterSomething/BetterHeyboxChat-plugins) | 官方及社区插件货架与投稿指南（内含通用 [MCP 调试 Skill](https://github.com/BetterSomething/BetterHeyboxChat-plugins/blob/main/heybox-dev-mcp/SKILL.md)） |
 
 ---
 
@@ -117,11 +118,12 @@ pnpm test
 
 ```text
 BetterHeyboxChat/
-├── installer/          # Rust 图形化安装器 (bhchat-installer)
-├── packages/loader/    # TypeScript 命令行补丁器 (bhchat)
-├── runtime/            # 注入客户端的运行时与内置插件市场
-├── docs/               # 对外开发与架构文档
-└── scripts/            # 构建、版本解析与测试脚本
+├── bhc-plugin-dev-skill/  # AI Agent 插件开发 Skill
+├── installer/             # Rust 图形化安装器 (bhchat-installer)
+├── packages/loader/       # TypeScript 命令行补丁器 (bhchat)
+├── runtime/               # 注入客户端的运行时与内置插件市场
+├── docs/                  # 对外开发与架构文档
+└── scripts/               # 构建、版本解析与测试脚本
 ```
 
 ---

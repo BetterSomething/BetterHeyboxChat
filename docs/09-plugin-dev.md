@@ -1,6 +1,6 @@
 # 插件开发指南
 
-这篇文档是给想自己动手写插件的开发者看的。写的过程中需要查具体接口参数，去看 [BHChat API 参考](./08-plugin-api.md)；想了解框架底层是怎么注入客户端的，可以看 [系统架构](./04-architecture.md)。
+这篇文档是给想自己动手写插件的开发者看的。写的过程中需要查具体接口参数，去看 [BHChat API 参考](./08-plugin-api.md)；想了解框架底层是怎么注入客户端的，可以看 [系统架构](./04-architecture.md)。用 AI 编程助手写插件时，可以把仓库里的 [bhc-plugin-dev Skill](../bhc-plugin-dev-skill/SKILL.md) 直接挂进去。
 
 ---
 
@@ -224,4 +224,4 @@ BetterHeyboxChat 的安装器和加载器只规定了**最低支持版本 1.56.0
 - **`screen-share-danmaku`**：想往官方特定区域（如屏幕共享画面、操作栏）动态挂载悬浮层或画中画 UI，可以参考它的 DOM 挂载和状态判断方式。
 - **`perf-tune`**：想配合框架做内存和性能策略，可以参考它怎么把策略留在插件里、把特权操作交给 `BHChat.perf` 和状态栏显示。
 - **`block-update`**：想了解怎么配合主进程（`main-bridge.js`）拦截特定网络请求以及怎么在设置里触发 `BHChat.patch.ensure()`。
-- **`heybox-dev-mcp`**：想做本地开发辅助工具（本地 HTTP 桥接、读取脱敏状态等），可以参考它的架构方式。
+- **`heybox-dev-mcp`**：想做本地开发辅助工具（本地 HTTP 桥接、读取脱敏状态等），可以参考它的架构方式；搭配它目录里的 [MCP Skill](https://github.com/BetterSomething/BetterHeyboxChat-plugins/blob/main/heybox-dev-mcp/SKILL.md)，还能直接让支持通用 MCP 的 Agent 调试运行中的客户端。
