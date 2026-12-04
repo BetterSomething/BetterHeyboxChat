@@ -213,7 +213,7 @@ function manifestFromGithubApi(apiJson, channel) {
     tag: tag || (channel === 'release' ? 'v' + version : 'dev'),
     artifact: asset.name,
     sha256: asset.digest,
-    notes: String(apiJson.body || '').split(/\r?\n/).filter(Boolean).slice(0, 6).join('\n').slice(0, 400),
+    notes: String(apiJson.body || '').replace(/\r\n/g, '\n').trim(),
     publishedAt: apiJson.published_at || '',
   });
 }
@@ -394,7 +394,7 @@ function mergeOfficialManifest(apiParsed, jsonParsed) {
       if (isFullSha256(apiMan.sha256)) {
         merged.sha256 = apiMan.sha256;
       }
-      if (!merged.notes && apiMan.notes) {
+      if (apiMan.notes) {
         merged.notes = apiMan.notes;
       }
       if (!merged.publishedAt && apiMan.publishedAt) {

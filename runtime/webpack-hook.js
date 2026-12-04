@@ -2282,19 +2282,42 @@
       '@keyframes bhc-view-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}',
       '@keyframes bhc-drawer-in{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:translateY(0)}}',
       '.bhchat-update-mask{position:fixed;inset:0;z-index:13000;display:flex;align-items:center;justify-content:center;background:var(--opacity-s5,rgba(0,0,0,.7))}',
-      '.bhchat-update-dialog{width:416px;max-width:calc(100vw - 48px);max-height:calc(100vh - 100px);padding:24px 0;border-radius:12px;background:var(--fill-1,#36393e);color:var(--text-1,#fff);display:flex;flex-direction:column}',
+      '.bhchat-update-dialog{width:460px;max-width:calc(100vw - 48px);max-height:min(620px,calc(100vh - 96px));padding:24px 0;border-radius:12px;background:var(--fill-1,#36393e);color:var(--text-1,#fff);display:flex;flex-direction:column}',
       'html[theme=light] .bhchat-update-dialog,body[theme=light] .bhchat-update-dialog{background:var(--fill-1,#fff);color:var(--text-1,#000)}',
       '.bhchat-update-dialog .dialog-title-group{margin-top:-24px;padding:24px 24px 12px;border-radius:12px 12px 0 0;background:var(--brand-h,#2d7d46);flex-shrink:0}',
       '.bhchat-update-dialog .dialog-title-group .title{font-weight:700;font-size:16px;line-height:22px;color:#fff}',
       '.bhchat-update-dialog .dialog-title-group .desc{margin-top:6px;font-size:13px;line-height:18px;color:hsla(0,0%,100%,.5)}',
-      '.bhchat-update-dialog .slot-wrapper{padding:16px 24px 0;overflow-y:auto;min-height:0;flex:1;scrollbar-width:thin;scrollbar-color:var(--opacity-3,rgba(255,255,255,.28)) transparent}',
+      '.bhchat-update-dialog .slot-wrapper{padding:16px 20px 8px 24px;overflow-y:auto;min-height:0;flex:1;scrollbar-width:thin;scrollbar-color:var(--opacity-3,rgba(255,255,255,.28)) transparent}',
       '.bhchat-update-dialog .slot-wrapper::-webkit-scrollbar{display:block;width:6px}',
       '.bhchat-update-dialog .slot-wrapper::-webkit-scrollbar-track{background:transparent}',
       '.bhchat-update-dialog .slot-wrapper::-webkit-scrollbar-thumb{background:var(--opacity-3,rgba(255,255,255,.28));border-radius:3px}',
       'html[theme=light] .bhchat-update-dialog .slot-wrapper,body[theme=light] .bhchat-update-dialog .slot-wrapper{scrollbar-color:var(--opacity-3,rgba(0,0,0,.28)) transparent}',
       'html[theme=light] .bhchat-update-dialog .slot-wrapper::-webkit-scrollbar-thumb,body[theme=light] .bhchat-update-dialog .slot-wrapper::-webkit-scrollbar-thumb{background:var(--opacity-3,rgba(0,0,0,.28))}',
-      '.bhchat-update-dialog .content{margin:0;font-weight:400;font-size:14px;line-height:24px;letter-spacing:.04em;color:var(--text-2,#d2d3d7);white-space:pre-wrap;word-break:break-word}',
+      '.bhchat-update-dialog .content{margin:0;font-weight:400;font-size:14px;line-height:22px;letter-spacing:.02em;color:var(--text-2,#d2d3d7);white-space:pre-wrap;word-break:break-word}',
       'html[theme=light] .bhchat-update-dialog .content,body[theme=light] .bhchat-update-dialog .content{color:var(--text-2,#32373c)}',
+      '.bhchat-update-dialog .content.bhchat-update-md{white-space:normal}',
+      '.bhchat-update-md>*:first-child{margin-top:0}',
+      '.bhchat-update-md>*:last-child{margin-bottom:0}',
+      '.bhchat-update-md h1,.bhchat-update-md h2,.bhchat-update-md h3,.bhchat-update-md h4{margin:14px 0 6px;font-weight:700;color:var(--text-1,#fff);line-height:1.4}',
+      'html[theme=light] .bhchat-update-md h1,html[theme=light] .bhchat-update-md h2,html[theme=light] .bhchat-update-md h3,html[theme=light] .bhchat-update-md h4,body[theme=light] .bhchat-update-md h1,body[theme=light] .bhchat-update-md h2,body[theme=light] .bhchat-update-md h3,body[theme=light] .bhchat-update-md h4{color:var(--text-1,#000)}',
+      '.bhchat-update-md h1{font-size:16px}',
+      '.bhchat-update-md h2{font-size:15px;padding-bottom:4px;border-bottom:1px solid var(--opacity-2,rgba(255,255,255,.12))}',
+      'html[theme=light] .bhchat-update-md h2,body[theme=light] .bhchat-update-md h2{border-bottom-color:var(--opacity-2,rgba(0,0,0,.1))}',
+      '.bhchat-update-md h3,.bhchat-update-md h4{font-size:14px}',
+      '.bhchat-update-md p{margin:6px 0}',
+      '.bhchat-update-md ul,.bhchat-update-md ol{margin:6px 0;padding-left:20px}',
+      '.bhchat-update-md li{margin:4px 0}',
+      '.bhchat-update-md code{padding:1px 5px;border-radius:4px;font-family:Consolas,Monaco,monospace;font-size:12.5px;background:var(--opacity-2,rgba(255,255,255,.1));color:var(--text-1,#fff)}',
+      'html[theme=light] .bhchat-update-md code,body[theme=light] .bhchat-update-md code{background:var(--opacity-2,rgba(0,0,0,.07));color:var(--text-1,#000)}',
+      '.bhchat-update-md pre{margin:8px 0;padding:10px 12px;border-radius:6px;overflow-x:auto;background:var(--opacity-1,rgba(0,0,0,.28))}',
+      'html[theme=light] .bhchat-update-md pre,body[theme=light] .bhchat-update-md pre{background:var(--opacity-1,rgba(0,0,0,.05))}',
+      '.bhchat-update-md pre code{padding:0;background:transparent}',
+      '.bhchat-update-md blockquote{margin:8px 0;padding:2px 0 2px 10px;border-left:3px solid var(--brand-h,#43b581);opacity:.9}',
+      '.bhchat-update-md hr{margin:12px 0;border:none;border-top:1px solid var(--opacity-2,rgba(255,255,255,.12))}',
+      'html[theme=light] .bhchat-update-md hr,body[theme=light] .bhchat-update-md hr{border-top-color:var(--opacity-2,rgba(0,0,0,.1))}',
+      '.bhchat-update-md a{color:var(--brand-text,#7dd95e);text-decoration:none}',
+      'html[theme=light] .bhchat-update-md a,body[theme=light] .bhchat-update-md a{color:var(--brand-h,#2d7d46)}',
+      '.bhchat-update-md a:hover{text-decoration:underline}',
       '.bhchat-update-dialog .btn-wrapper{width:100%;min-height:42px;margin-top:20px;display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:0 24px;flex-shrink:0;flex-wrap:wrap}',
       '.bhchat-update-dialog .btn-wrapper .bhchat-btn{min-width:96px}',
       '.bhchat-update-progress,.betterheyboxchat-setting-block .bhchat-update-progress{margin:10px 0 0;padding:0 0 2px}',
@@ -3059,6 +3082,133 @@
       for (var i = 0; i < buttons.length; i++) buttons[i].disabled = !!disabled;
     }
 
+    function escapeUpdateHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function renderInlineMarkdown(escapedLine) {
+      var codes = [];
+      var text = escapedLine.replace(/`([^`\n]+)`/g, function (_m, code) {
+        var idx = codes.length;
+        codes.push('<code>' + code + '</code>');
+        return '\x00INLINECODE' + idx + '\x00';
+      });
+      text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_m, label, url) {
+        return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+      });
+      text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      text = text.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+      text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+      text = text.replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+      return text.replace(/\x00INLINECODE(\d+)\x00/g, function (_m, idx) {
+        return codes[Number(idx)] || '';
+      });
+    }
+
+    function renderUpdateMarkdown(md) {
+      var raw = String(md || '').replace(/\r\n/g, '\n').trim();
+      if (!raw) return '';
+      var fences = [];
+      var stripped = raw.replace(/```[^\n]*\n([\s\S]*?)```/g, function (_m, body) {
+        var idx = fences.length;
+        fences.push('<pre><code>' + escapeUpdateHtml(body.replace(/\n$/, '')) + '</code></pre>');
+        return '\n\x00FENCEBLOCK' + idx + '\x00\n';
+      });
+      var lines = stripped.split('\n');
+      var out = [];
+      var listType = '';
+      var listItems = [];
+      var quoteLines = [];
+      var paraLines = [];
+
+      function flushList() {
+        if (!listType || !listItems.length) return;
+        out.push('<' + listType + '>' + listItems.join('') + '</' + listType + '>');
+        listType = '';
+        listItems = [];
+      }
+
+      function flushQuote() {
+        if (!quoteLines.length) return;
+        out.push('<blockquote>' + quoteLines.join('<br>') + '</blockquote>');
+        quoteLines = [];
+      }
+
+      function flushPara() {
+        if (!paraLines.length) return;
+        out.push('<p>' + paraLines.join('<br>') + '</p>');
+        paraLines = [];
+      }
+
+      function flushAll() {
+        flushPara();
+        flushList();
+        flushQuote();
+      }
+
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        var trimmed = line.trim();
+        if (!trimmed) {
+          flushAll();
+          continue;
+        }
+        var fenceMatch = /^\x00FENCEBLOCK(\d+)\x00$/.exec(trimmed);
+        if (fenceMatch) {
+          flushAll();
+          out.push(fences[Number(fenceMatch[1])] || '');
+          continue;
+        }
+        var headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+        if (headingMatch) {
+          flushAll();
+          var level = headingMatch[1].length;
+          out.push('<h' + level + '>' + renderInlineMarkdown(escapeUpdateHtml(headingMatch[2])) + '</h' + level + '>');
+          continue;
+        }
+        if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+          flushAll();
+          out.push('<hr>');
+          continue;
+        }
+        var quoteMatch = /^>\s?(.*)$/.exec(trimmed);
+        if (quoteMatch) {
+          flushPara();
+          flushList();
+          quoteLines.push(renderInlineMarkdown(escapeUpdateHtml(quoteMatch[1])));
+          continue;
+        }
+        var ulMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
+        if (ulMatch) {
+          flushPara();
+          flushQuote();
+          if (listType && listType !== 'ul') flushList();
+          listType = 'ul';
+          listItems.push('<li>' + renderInlineMarkdown(escapeUpdateHtml(ulMatch[1])) + '</li>');
+          continue;
+        }
+        var olMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
+        if (olMatch) {
+          flushPara();
+          flushQuote();
+          if (listType && listType !== 'ol') flushList();
+          listType = 'ol';
+          listItems.push('<li>' + renderInlineMarkdown(escapeUpdateHtml(olMatch[1])) + '</li>');
+          continue;
+        }
+        flushList();
+        flushQuote();
+        paraLines.push(renderInlineMarkdown(escapeUpdateHtml(trimmed)));
+      }
+      flushAll();
+      return out.join('');
+    }
+
     function renderDialog() {
       var result = state.result;
       if (!result || !result.remote) {
@@ -3085,9 +3235,26 @@
       head.querySelector('.title').textContent = title;
       var slot = document.createElement('div');
       slot.className = 'slot-wrapper';
-      var content = document.createElement('p');
-      content.className = 'content';
-      content.textContent = notes;
+      var content;
+      if (state.error) {
+        content = document.createElement('p');
+        content.className = 'content';
+        content.textContent = notes;
+      } else {
+        content = document.createElement('div');
+        content.className = 'content bhchat-update-md';
+        content.innerHTML = renderUpdateMarkdown(notes);
+        content.addEventListener('click', function (e) {
+          var target = e && e.target && e.target.closest ? e.target.closest('a') : null;
+          if (!target) return;
+          var href = target.getAttribute('href');
+          if (!href) return;
+          e.preventDefault();
+          try {
+            window.open(href, '_blank');
+          } catch (err) {}
+        });
+      }
       slot.appendChild(content);
       var progress = null;
       if (state.applying) {
