@@ -119,3 +119,12 @@ jobs:
             gh release create "v$env:VERSION" --title $env:VERSION --notes-file release-notes.md --target "$env:GITHUB_SHA" "$env:ARTIFACT" update.json
             if ($LASTEXITCODE -ne 0) { throw "Failed to create release" }
           }
+
+      - name: Upload to OpenList
+        env:
+          OPENLIST_USERNAME: ${{ secrets.OPENLIST_USERNAME }}
+          OPENLIST_PASSWORD: ${{ secrets.OPENLIST_PASSWORD }}
+          OPENLIST_URL: ${{ vars.OPENLIST_URL }}
+          ARTIFACT: ${{ steps.buildinfo.outputs.artifact }}
+        shell: pwsh
+        run: node scripts/upload-openlist.mjs --channel release --artifact $env:ARTIFACT --manifest update.json

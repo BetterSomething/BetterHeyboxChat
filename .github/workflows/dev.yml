@@ -108,3 +108,12 @@ jobs:
             gh release create dev "$env:INSTALLER_PATH" update.json --prerelease --title "BetterHeyboxChat dev ($env:BHC_VERSION)" --notes-file release-notes.md
             if ($LASTEXITCODE -ne 0) { throw "Failed to create dev release" }
           }
+
+      - name: Upload to OpenList
+        env:
+          OPENLIST_USERNAME: ${{ secrets.OPENLIST_USERNAME }}
+          OPENLIST_PASSWORD: ${{ secrets.OPENLIST_PASSWORD }}
+          OPENLIST_URL: ${{ vars.OPENLIST_URL }}
+          ARTIFACT: ${{ steps.ver.outputs.artifact }}
+        shell: pwsh
+        run: node scripts/upload-openlist.mjs --channel dev --artifact $env:ARTIFACT --manifest update.json --prune
