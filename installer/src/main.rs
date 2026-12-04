@@ -19,11 +19,19 @@ use app::InstallerApp;
 use detect::detect_install;
 use patch::reinstall_patches_managed;
 
+fn load_window_icon() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()
+}
+
 fn viewport() -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
+    let mut builder = egui::ViewportBuilder::default()
         .with_inner_size([520.0, 560.0])
         .with_min_inner_size([480.0, 360.0])
-        .with_title("BetterHeyboxChat Installer")
+        .with_title("BetterHeyboxChat Installer");
+    if let Some(icon) = load_window_icon() {
+        builder = builder.with_icon(icon);
+    }
+    builder
 }
 
 fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
@@ -85,5 +93,18 @@ fn main() -> eframe::Result<()> {
             eprintln!("[BetterHeyboxChat] wgpu 启动失败，回退 OpenGL: {err}");
             run(eframe::Renderer::Glow)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_window_icon;
+
+    #[test]
+    fn embedded_window_icon_decodes() {
+        let icon = load_window_icon().expect("icon.png 应能正常解码为窗口图标");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
     }
 }
