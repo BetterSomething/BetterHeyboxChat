@@ -2,6 +2,7 @@
   "name": "@betterheyboxchat/loader",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "BetterHeyboxChat 补丁安装器 CLI",
   "type": "module",
   "bin": {

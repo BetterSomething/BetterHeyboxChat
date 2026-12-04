@@ -9,6 +9,7 @@
 [![CI](https://github.com/BetterSomething/BetterHeyboxChat/actions/workflows/ci.yml/badge.svg)](https://github.com/BetterSomething/BetterHeyboxChat/actions/workflows/ci.yml)
 [![Release installer](https://github.com/BetterSomething/BetterHeyboxChat/actions/workflows/release.yml/badge.svg)](https://github.com/BetterSomething/BetterHeyboxChat/actions/workflows/release.yml)
 [![Dev installer](https://github.com/BetterSomething/BetterHeyboxChat/actions/workflows/dev.yml/badge.svg)](https://github.com/BetterSomething/BetterHeyboxChat/actions/workflows/dev.yml)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 支持黑盒语音 **1.56.0 及以上** | 用户交流群：`1085416242`
 
@@ -131,3 +132,9 @@ BetterHeyboxChat/
 ## 🙏 鸣谢
 
 - 各大 Agent
+
+---
+
+## 📄 开源协议
+
+本项目基于 [Apache License 2.0](LICENSE) 开源。
