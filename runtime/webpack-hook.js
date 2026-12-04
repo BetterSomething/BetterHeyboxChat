@@ -17,6 +17,7 @@
   var MENU_KEY = 'betterheyboxchat';
   var MENU_LABEL = 'BetterHeyboxChat';
   var COMPONENT_NAME = 'BetterHeyboxChatSetting';
+  var QQ_GROUP_ID = '1085416242';
 
   // 探测标记：命中即认，不看 ID。
   var USER_CONFIG_MARKERS = [
@@ -333,6 +334,7 @@
           updateChecking: false,
           updateDownloading: false,
           updatePercent: 0,
+          qqGroupCopied: false,
         };
       },
       computed: {
@@ -548,6 +550,10 @@
           }
         }
         if (this._onDialogKey) document.removeEventListener('keydown', this._onDialogKey);
+        if (this._qqCopyTimer) {
+          clearTimeout(this._qqCopyTimer);
+          this._qqCopyTimer = null;
+        }
       },
       methods: {
         refresh: function () {
@@ -662,6 +668,36 @@
         onReplayOnboard: function () {
           if (window.BHChat && window.BHChat.onboard && window.BHChat.onboard.replay) {
             window.BHChat.onboard.replay();
+          }
+        },
+        onCopyQqGroup: function () {
+          var self = this;
+          function markCopied() {
+            self.qqGroupCopied = true;
+            if (self._qqCopyTimer) clearTimeout(self._qqCopyTimer);
+            self._qqCopyTimer = setTimeout(function () {
+              self.qqGroupCopied = false;
+              self._qqCopyTimer = null;
+            }, 1800);
+          }
+          function fallbackCopy() {
+            try {
+              var ta = document.createElement('textarea');
+              ta.value = QQ_GROUP_ID;
+              ta.setAttribute('readonly', '');
+              ta.style.position = 'fixed';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.select();
+              var ok = document.execCommand('copy');
+              document.body.removeChild(ta);
+              if (ok) markCopied();
+            } catch (err) {}
+          }
+          if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(QQ_GROUP_ID).then(markCopied, fallbackCopy);
+          } else {
+            fallbackCopy();
           }
         },
         onBackFromSettings: function () {
@@ -1106,6 +1142,19 @@
               '框架 v' + stripLeadingV(this.frameworkVersion) + ' · ' + this.frameworkChannelLabel,
             ),
             h('span', { class: 'bhc-meta-chip' }, this.clientVersionLabel),
+            h(
+              'button',
+              {
+                class: {
+                  'bhc-meta-chip': true,
+                  'is-copyable': true,
+                  'is-copied': this.qqGroupCopied,
+                },
+                attrs: { type: 'button', title: '点击复制用户交流 QQ 群号' },
+                on: { click: this.onCopyQqGroup },
+              },
+              this.qqGroupCopied ? '已复制 QQ 群 ' + QQ_GROUP_ID : 'QQ 群 ' + QQ_GROUP_ID,
+            ),
           ];
           if (this.updateAvailable && !this.updateIgnored) {
             var remoteVer =
@@ -1675,6 +1724,30 @@
             ]),
           ]);
 
+          var communitySection = h('div', { class: 'bhc-section' }, [
+            h('h3', { class: 'bhc-section-title' }, '社区与交流'),
+            h('div', { class: 'bhc-card-group' }, [
+              h('div', { class: 'bhc-setting-row' }, [
+                h('div', { class: 'bhc-setting-info' }, [
+                  h('div', { class: 'bhc-setting-label' }, '用户交流 QQ 群'),
+                  h(
+                    'div',
+                    { class: 'bhc-setting-hint' },
+                    '群号：' + QQ_GROUP_ID + '（问题反馈、插件交流与更新通知）',
+                  ),
+                ]),
+                hBtn(
+                  h,
+                  this.qqGroupCopied ? '已复制' : '复制群号',
+                  'secondary',
+                  this.onCopyQqGroup,
+                  false,
+                  { sm: true },
+                ),
+              ]),
+            ]),
+          ]);
+
           var devSectionChildren = [
             h('div', { class: 'bhc-section-head' }, [
               h('h3', { class: 'bhc-section-title' }, '开发者与高级诊断'),
@@ -1740,6 +1813,7 @@
               h('div', { class: 'bhc-card-group' }, updateSectionRows),
             ]),
             uiSection,
+            communitySection,
             h('div', { class: 'bhc-section' }, devSectionChildren),
           ]);
         },
@@ -2015,6 +2089,10 @@
       'html[theme=light] .betterheyboxchat-setting-block .bhc-meta-chip,body[theme=light] .betterheyboxchat-setting-block .bhc-meta-chip{color:var(--text-2,#4e5058)}',
       '.betterheyboxchat-setting-block .bhc-meta-chip.has-update{background:var(--bhc-select-bg);border-color:rgba(125,217,94,.35);color:var(--brand-text,#7dd95e);cursor:pointer;font-family:inherit}',
       '.betterheyboxchat-setting-block .bhc-meta-chip.has-update:hover{filter:brightness(1.08)}',
+      '.betterheyboxchat-setting-block .bhc-meta-chip.is-copyable{cursor:pointer;font-family:inherit;transition:border-color .15s,color .15s,background .15s}',
+      '.betterheyboxchat-setting-block .bhc-meta-chip.is-copyable:hover{border-color:var(--bhc-border-2);color:var(--text-1,#f2f3f5)}',
+      'html[theme=light] .betterheyboxchat-setting-block .bhc-meta-chip.is-copyable:hover,body[theme=light] .betterheyboxchat-setting-block .bhc-meta-chip.is-copyable:hover{color:var(--text-1,#1e2124)}',
+      '.betterheyboxchat-setting-block .bhc-meta-chip.is-copied{background:var(--bhc-select-bg);border-color:rgba(125,217,94,.35);color:var(--brand-text,#7dd95e)}',
       '.betterheyboxchat-setting-block .bhc-nav-tabs{display:flex;align-items:center;gap:20px;margin-top:14px}',
       '.betterheyboxchat-setting-block .bhc-nav-tab{position:relative;display:inline-flex;align-items:center;gap:7px;padding:0 2px 11px;border:none;background:transparent;color:var(--text-2,#b5bac1);font-family:inherit;font-size:14px;font-weight:700;cursor:pointer;transition:color .15s}',
       'html[theme=light] .betterheyboxchat-setting-block .bhc-nav-tab,body[theme=light] .betterheyboxchat-setting-block .bhc-nav-tab{color:var(--text-2,#4e5058)}',

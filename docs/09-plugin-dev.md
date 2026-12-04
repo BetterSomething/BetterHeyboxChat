@@ -1,34 +1,42 @@
 # 插件开发指南
 
-面向要写插件的人。API 细节见 [08-plugin-api.md](./08-plugin-api.md)，架构见 [04-architecture.md](./04-architecture.md)。
+这篇文档是给想自己动手写插件的开发者看的。写的过程中需要查具体接口参数，去看 [BHChat API 参考](./08-plugin-api.md)；想了解框架底层是怎么注入客户端的，可以看 [系统架构](./04-architecture.md)。
 
-## 环境
+---
 
+## 先了解运行环境
 
-| 项   | 值                                                      |
-| --- | ------------------------------------------------------ |
-| 客户端 | 黑盒语音 **1.56.0 及以上**（无上限，须同时兼容，见下方「版本兼容」） |
-| 前端  | Vue **2.7 runtime-only** + Vuex + Webpack              |
-| 注入点 | 渲染进程；不要改主进程 `.jsm`                                     |
-| 调试  | 安装后 `F12` / `Ctrl+Shift+I`；右下角 **BHC vx.x.x** 角标表示 runtime 已加载 |
+开始写代码之前，记住这四个前提能帮你少踩一半坑：
 
+| 项目 | 实际情况 |
+| --- | --- |
+| 支持的客户端 | 黑盒语音 **1.56.0 及以上**（不设上限，新版本原则上直接兼容，详见下方「版本兼容」） |
+| 前端技术栈 | **Vue 2.7（runtime-only）** + Vuex + Webpack |
+| 插件运行位置 | 跑在**渲染进程**里；不要去改主进程或官方安装包里的二进制文件 |
+| 调试手段 | 装好框架后在客户端按 `F12` / `Ctrl+Shift+I` 打开控制台；右下角有 **BHC vx.x.x** 角标说明运行时已正常加载 |
 
-改仓库根目录 `runtime/` 后，用 **Debug** 安装器重装即可（不必 `cargo build`）。Release 安装器内嵌 runtime，改完要重新 `cargo build --release`。
+如果你同时也在修改框架本身的代码（`runtime/`）：
+- **图形安装器**：改完直接用 **Debug 版安装器**重装一次就行，不用每次都 `cargo build`（Release 版才把 `runtime/` 打进了 exe）。
+- **命令行工具**：先跑 `pnpm build` 同步文件，再跑 `pnpm bhchat install --yes`（需要管理员权限，且不会自动帮你重启客户端）。
 
-CLI：`pnpm build` 后 `pnpm bhchat install --yes`（需管理员；不会自动重启客户端）。
+---
 
-## 目录与清单
+## 从零写一个最小插件
 
-框架仓只内置 `runtime/plugins/marketplace/`。功能插件放独立仓 [BetterHeyboxChat-plugins](https://github.com/BetterSomething/BetterHeyboxChat-plugins)，用户从市场安装后落到数据目录。
+### 1. 插件目录放哪
 
-新插件不要写进 `runtime/plugins/` / `plugins.json`。目录结构：
+框架本身**只内置了一个插件市场**（`runtime/plugins/marketplace/`）。所有功能插件、示例插件和第三方投稿，都放在独立的插件仓库 [BetterHeyboxChat-plugins](https://github.com/BetterSomething/BetterHeyboxChat-plugins) 里，不要把新插件塞进框架仓库的 `runtime/plugins/`。
 
+一个插件通常只需要两三个文件：
+
+```text
+my-plugin/
+  manifest.json      # 必填：插件信息和入口配置
+  index.js           # 必填：入口脚本
+  style.css          # 可选：样式文件，填进 manifest.style 后框架会自动注入
 ```
-BetterHeyboxChat-plugins/your-plugin/
-  manifest.json
-  index.js
-  style.css          # 可选，写进 manifest.style，由 loader 注入
-```
+
+### 2. 写好 `manifest.json`
 
 ```json
 {
@@ -37,66 +45,40 @@ BetterHeyboxChat-plugins/your-plugin/
   "version": "1.0.0",
   "author": "你的名字",
   "repository": "https://github.com/you/my-plugin",
-  "desc": "简要说明这个插件能做什么（最多 100 字）",
+  "desc": "一句话说明这个插件能干嘛（纯文本，最多 100 字）",
   "minClientVersion": "1.56.0",
   "enabled": true,
   "entry": "index.js"
 }
 ```
 
-`id` 必须与目录名相同。`author`、`repository`、`desc` 会显示在设置页（仓库可点开）。`desc` 不超过 100 字，不要写 HTML。`enabled` 是默认值；用户可在设置里关掉，写入 `bhchat.plugins.enabled`，**重启后** loader 才跳过脚本。额外脚本写进 `files`，不要写死 `../betterheyboxchat/plugins/...`。
+写清单时注意这几条：
+- `id` 必须和你的插件文件夹名字完全一致。
+- `desc` 最多 100 字，只能写纯文本，不要塞 HTML 标签（设置页会过滤掉）。
+- `repository` 只能填 `http://` 或 `https://` 链接，用户可以在设置页点开。
+- `enabled` 只是首次安装时的默认开关；用户后续在设置里关掉后，会优先按用户的选择来。
+- `minClientVersion` 是**最低**兼容版本，不是“只支持这一个版本”。只要用到了基础接口，保持 `"1.56.0"` 就行，不要随手填成最新客户端版本号，免得老版本用户装不上。
+- 如果你的插件拆了多个 JS 文件，把额外文件写进 `files` 数组（或配合打包/合并），不要在代码里写死 `../betterheyboxchat/plugins/...` 这种相对路径，因为用户插件其实放在 `{dataRoot}/plugins/`。
 
-`minClientVersion` 是**下限**，不是「只支持这一版」。框架本身不设版本上限，更高的客户端只要不低于下限就会装、会加载。插件也不应写死上限；不要无故把下限抬到最新版。
+### 3. 写好 `index.js`
 
-用户插件用设置页「插件市场」从在线货架安装，或导入本地 zip/文件夹。文件写到数据目录（默认 `%APPDATA%\BetterHeyboxChat\plugins\<id>\`）。官方示例与第三方投稿都在独立仓，发 PR 即可。
-
-第三方插件发到独立仓，不要 PR 进框架仓：
-
-```
-BetterHeyboxChat-plugins/
-  registry.json          # 货架，客户端只拉这一份
-  your-plugin/
-    manifest.json
-    index.js
-```
-
-在 `registry.json` 的 `plugins` 数组加一行（id 与目录名相同），发 PR。客户端安装时再下载该目录的 `manifest.json`、`entry`、可选 `style` 与 `files`。
-
-调试未发布的货架插件：在设置页「插件市场 → 本地调试」打开开关，填入或选择本地插件仓根目录（须含 `registry.json`，路径可改）。刷新货架 / 安装 / 更新会读这个目录，仍复制到用户插件目录，**重启后生效**。关掉开关即回到在线货架。
-
-## 版本兼容
-
-框架安装器 / loader 只设**最低支持版本 1.56.0**（含，常量 `MIN_SUPPORTED_CLIENT_VERSION`），**不设上限**：官方发新版后探测出的版本不低于 1.56.0 即可安装，不需要为每个新版本改代码。文档、框架代码、货架插件都按「1.56.0 及以上」写，不要逐个列举版本号，也不要写死「仅 1.56」或「仅 1.57」。
-
-| 方向 | 含义 | 做法 |
-| --- | --- | --- |
-| 向后 | 新代码仍能在最旧的受支持客户端上跑 | 新 API / 新 DOM / 新 `$rtc` 方法先 `typeof` 探测，没有就降级或提示，不要假设一定有 |
-| 向前 | 旧插件在更新的客户端上仍能加载 | `minClientVersion` 只写真正需要的下限；新版本发布后核对 webpack 入口（框架已改特征探测）、选择器、Vuex mutation |
-
-硬规则：
-
-1. 插件优先走 `BHChat` 稳定面（`mapState` / `watch` / EventBus 经框架、`storage`），不要写死 `__bhchat_require__(数字)`。
-2. 必须碰官方模块或 DOM 时：先确认工厂 / 节点 / 函数存在，再调用。参考 `screen-share-danmaku` 对 `$rtc.tryP2PReupgrade` 的处理。官方导出也可能**被删掉**（例：1.59.0 删了 `decorate` 模块的 `lI`），此时要给出降级结果，不要直接 reject 当整条链路不可用。
-3. 1.56.0 是 Electron 33，1.57.0 及之后是 Electron 43.4.1（后续版本以官方为准）。渲染进程 Node API（`http` / `fs`）两边目前都有，但不要依赖某一 Electron 大版本才有的行为。
-4. 文档写支持的客户端时写「1.56.0 及以上」。某一版没有的能力，写「该版无此 API，已降级」，不要写成整插件不可用。
-5. 官方客户端更新后：安装器 / loader 支持 ≥1.56.0 的任意新版客户端，无需等待框架改版本号即可识别安装；若官方通过整包热更新替换了 `versions/<新版本>/` 目录，重新运行一次安装器即可恢复 BHC（原地小文件热修则由主进程桥在下次启动时自动补回）。插件侧只需在新版上实测，按上表核对入口、选择器与 Vuex mutation，发现问题只修具体插件，不要给框架加版本上限。
-
-## 最小插件
+下面这个例子会在客户端加载完成后注入一行样式，并在设置页里注册一个属于自己的设置面板：
 
 ```javascript
 (function () {
   'use strict';
 
   function activate() {
-    BHChat.injectCSS('.my-plugin-mark{outline:1px dashed #6ee7b7}');
+    BHChat.injectCSS('.my-plugin-mark { outline: 1px dashed #6ee7b7; }');
+
     BHChat.registerPanel({
-      id: 'my-plugin',
+      id: 'my-plugin', // 必须和 manifest.json 里的 id 一致，列表才会显示「设置 ›」按钮
       title: '我的插件',
       component: {
         render: function (h) {
           return h('div', [
             h('div', { class: 'cell-title' }, '我的插件'),
-            h('p', { class: 'text-tx-2 text-[13px]' }, '已加载 v' + BHChat.version),
+            h('p', { class: 'text-tx-2 text-[13px]' }, '当前框架版本：' + BHChat.version),
           ]);
         },
       },
@@ -107,150 +89,139 @@ BetterHeyboxChat-plugins/
 })();
 ```
 
-要点：
+写脚本和设置页时有四个容易忽略的规矩：
+1. **用立即执行函数（IIFE）包起来**，加上 `'use strict'`，不要把临时变量直接挂到 `window` 上污染全局。
+2. **通过 `BHChat.onReady(activate)` 启动**，这样能保证运行时已经初始化好。
+3. **设置组件必须写 `render(h)`**：官方打包出来的 Vue 是 runtime-only 版本，没有模板编译器。你如果写 `template: '<div>...</div>'`，点开设置页只会看到一片空白。
+4. **复用内置样式类**：列表项用 `bhchat-list` + `row`，开关用 `bhchat-switch`，按钮用 `bhchat-btn` / `bhchat-btn-primary`，输入框用 `bhchat-native-input`，滑块用 `bhchat-native-range`。这样长相跟框架自带设置页完全一致，别把按钮或开关硬写成纯文本行。
 
-1. IIFE + `'use strict'`，不要污染全局（除你文档化的 `BHChat.xxx`）
-2. 在 `onReady` 里启动：此时 `BHChat` 已在，且马上会 `_ready`
-3. 设置 UI 必须 `render(h)`，不能写 `template`
-4. 控件要分样子：列表用 `row` + `bhchat-list`，开关用 `bhchat-switch`，按钮用 `bhchat-btn` / `bhchat-btn-primary`，输入用 `bhchat-native-input`，滑条用 `bhchat-native-range`。不要把按钮和开关做成 `row pointer-keyset` 文本行
+---
 
+## 常用开发套路
 
+### 监听房间或官方状态变化
 
-## 订阅房间状态
+**千万不要自己写 `setInterval` 轮询 Vuex**。直接用框架提供的 `BHChat.watch`，它会在底层优先走 Vuex 的响应式监听（store 还没挂载时会暂时退化成 500ms 检查一次，挂载后自动切回响应式）。
 
-不要自己 `setInterval` 扫 Vuex。用 `watch`，并先读一次当前值：
+因为 `watch` 默认只在**变化时**才触发，启动时记得手动先读一次当前状态：
 
 ```javascript
-function currentRoom() {
+function getCurrentRoom() {
   return BHChat.mapState(['cur_room_data']).cur_room_data || null;
 }
 
-function onRoom(room) {
-  console.log(room ? room.room_id : '不在房间');
+function handleRoomChange(room) {
+  console.log(room ? '当前在房间：' + room.room_id : '当前不在房间里');
 }
 
 function activate() {
-  onRoom(currentRoom());
-  BHChat.watch(function () {
-    return currentRoom();
-  }, onRoom);
+  handleRoomChange(getCurrentRoom());
+  BHChat.watch(getCurrentRoom, handleRoomChange);
 }
 ```
 
-`getVue()` / `getStore()` 在 `#app` 未挂载时可能为 `null`，`watch` 此时会退化为 500ms 轮询。
+### 保存插件自己的配置
 
-## 本地存储
+一定要用 `BHChat.storage.ns('你的插件id')`，它会自动在所有 key 前面加上 `bhchat.plugin.<id>.` 前缀，避免跟框架自己的存储键（比如 `bhchat.plugins.enabled`）撞车：
 
 ```javascript
 var store = BHChat.storage.ns('my-plugin');
 
 await store.set('volume', 0.8);
-var volume = await store.get('volume'); // 0.8
+var volume = await store.get('volume'); // 返回 0.8，不存在时返回 null
 await store.del('volume');
 ```
 
-不要用裸 key，以免和框架的 `bhchat.plugins.enabled`、`bhchat.custom_room_bg` 冲突。
+### 启停和重启生效怎么处理
 
-## 启用 / 禁用 / 重启
+用户在「设置 → BetterHeyboxChat → 已安装插件」里关闭某个插件时，框架只会记录开关状态，**不会**把当前正在跑的脚本强行从内存里删掉。
 
-用户在设置 → BetterHeyboxChat → 已安装插件里切换。当前进程**不会**卸载已运行的脚本。
+- 用 `BHChat.listPlugins()` 可以看到每个插件的 `enabled`（用户是否开启）和 `loaded`（本次启动有没有加载它）。只要 `enabled !== loaded`，框架就会在顶部提示用户需要重启。
+- 如果你的插件需要提示或主动重启生效，直接调用 `BHChat.restart()`。它会先把用户当前所在的页面和语音频道记下来再重启客户端，重启后尽量帮你自动恢复现场。
+- 除非你非常清楚自己在做什么，否则不用在插件里再自己写一套“关掉开关就热卸载所有 DOM”的复杂逻辑，老老实实让框架提示重启更稳。
 
-- `BHChat.listPlugins()` 里 `enabled !== loaded` 表示需要重启
-- 需要立刻生效时调用 `BHChat.restart()`（与设置页「立即重启客户端」相同）。会先记下当前页面和语音频道，重启后尽量加回去。
-- 插件自己不要在 `activate` 里再注册一份启停逻辑去热拆 DOM，除非你明确支持
-
-
-
-## 打开设置
+### 主动打开设置页
 
 ```javascript
-BHChat.openSettings('betterheyboxchat');
-BHChat.openPanel('marketplace'); // 打开设置并跳转插件市场
+BHChat.openSettings('betterheyboxchat'); // 打开设置并切到 BHC 主页
+BHChat.openPanel('marketplace');        // 打开设置并直接跳到插件市场
+BHChat.openPanel('my-plugin');          // 打开设置并直接钻进你自己的插件面板
 ```
 
+---
 
+## 本地调试与发布
 
-## 调试检查单
+### 不用推 GitHub，直接在客户端里本地调试
 
-1. 重装补丁后右下角有 **BHC vx.x.x**
-2. 设置侧栏有 BetterHeyboxChat（在「隐私设置」与「语音和屏幕共享」之间）
-3. Console 无 `[BetterHeyboxChat] boot failed`
-4. 已安装插件里对应项出现「设置」；点开能看到你的 `registerPanel` 页面，点「返回」回到列表
-5. 关掉插件 → 点立即重启 → 该区块消失、入口脚本不再执行
+1. 准备一个包含 `registry.json` 的本地插件仓库目录（可以直接克隆 [BetterHeyboxChat-plugins](https://github.com/BetterSomething/BetterHeyboxChat-plugins)）。
+2. 在客户端打开 **设置 → BetterHeyboxChat → 插件市场**，打开**「本地调试」**开关，把路径指向你的本地仓库根目录。
+3. 在市场里刷新并安装你的插件——它依然会被复制到用户数据目录（默认 `%APPDATA%\BetterHeyboxChat\plugins\<id>\`），改完代码后在市场里点更新/重装并重启客户端即可测试。关掉开关就切回线上仓库。
+4. 也可以直接用市场里的「导入本地插件」导入 zip 包或单个插件文件夹。
 
+### 上线前自查清单
 
+1. 重装完能看到右下角有 `BHC vx.x.x` 角标（如果没关掉显示）。
+2. 设置侧栏里能看到 `BetterHeyboxChat`（通常在「隐私设置」和「语音和屏幕共享」之间）。
+3. 按 `F12` 看控制台，没有 `[BetterHeyboxChat] boot failed` 这类启动报错。
+4. 已安装插件列表里你的插件旁边出现了「设置 ›」按钮；点进去能正常显示面板，点「← 返回插件列表」能正常退回。
+5. 把你的插件开关关掉并点击「立即重启客户端」，重启后面板消失，脚本也不再执行。
 
-## 禁止事项
+### 投稿到插件市场
 
-项目边界：
+第三方插件请提交 PR 到独立仓 [BetterHeyboxChat-plugins](https://github.com/BetterSomething/BetterHeyboxChat-plugins)，不要往主框架仓库提 PR：
 
-- 不要改 `ELECTRON_ENV`（`local` 会导致正式包拉调试前端，整窗灰屏）
-- 不要 Proxy / 替换 `electron.BrowserWindow`
-- 不要在 webpack 工厂未就绪时 `__webpack_require__` 官方模块；不要把模块数字 ID 写进插件当唯一入口
-- 不要 hook TRTC / 火山 RTC 音频管线
-- 不要伪造服务端协议、破解权限、改 Overlay DLL
-- 不要把异常一路抛到未捕获（可能进官方 Sentry）；包在 `try/catch` 或让 `BHChat.on` 替你吞掉
+```text
+BetterHeyboxChat-plugins/
+  registry.json          # 插件市场总目录，客户端每次只拉这一个文件
+  your-plugin/
+    manifest.json
+    index.js
+```
 
+你只需要把插件目录放进去，并在 `registry.json` 的 `plugins` 数组里加上你的插件条目（`id` 和目录名保持一致）就行。客户端安装时会自动按清单去拉目录里的 `manifest.json`、`entry`、`style` 和 `files`。
 
+---
 
-## 参考实现
+## 版本兼容
 
-官方货架 `custom-room-bg`：
+BetterHeyboxChat 的安装器和加载器只规定了**最低支持版本 1.56.0**（代码里对应常量 `MIN_SUPPORTED_CLIENT_VERSION`），**不设最高版本限制**。官方客户端发新版后，只要版本号不低于 1.56.0，框架不用发版也能直接识别并安装。
 
-- `BHChat.watch` 订阅 `cur_room_data`
-- `registerPanel` 提供房间背景表单
-- `BHChat.roomBg` 作为该插件的公开命令
+为了让一份插件能在所有受支持版本上跑通，请遵守两条方向不同的兼容习惯：
 
-官方货架 `channel-tts`：
+| 方向 | 意思是 | 应该怎么做 |
+| --- | --- | --- |
+| 向后兼容 | 用最新客户端接口写的新插件，在 1.56.0 上也不能崩 | 调用官方新出的 API、DOM 节点或 `$rtc` 方法前，先 `typeof` 或判空检查；没有就降级处理或给出提示，别假设一定存在。 |
+| 向前兼容 | 以前写的插件，官方发了新版本后尽量还能跑 | `manifest.json` 里的 `minClientVersion` 只写你真正依赖的最低版本；有新版客户端时重点检查选择器、Vuex mutation 和探测到的内部导出有没有被官方改名或删掉。 |
 
-- 经 `__bhchat_module_map__.EVENT_BUS` 订阅 `SOCKET_SEND_MESSAGE` / `SOCKET_USER_IM_MESSAGE`（不要写死模块数字 ID）
-- 只朗读当前正在看的频道的**新**消息（`channel_data` / `channelIMId` / 语音频道，含语音房文字），用 `window.speechSynthesis` 排队播放
-- `registerPanel` 提供语速、音量、是否读昵称、测试朗读、立即停止
+再补几条硬性约定：
 
-官方货架 `misc-fix`（含原 `laughter-fav-fix`）：
+1. **优先走 `BHChat` 稳定接口**：像读状态（`mapState` / `watch`）、读写配置（`storage`）、跨版本弹窗等，能用 `BHChat` 就别直接去撬内部对象，更不要在插件里写死 `__bhchat_require__(数字)`。
+2. **必须碰官方模块时先探测、能降级**：官方有时会删掉老版本才有的导出（比如 1.59.0 就删了房间装饰模块里的 `lI` 接口）。碰到这种外部依赖，拿不到就返回降级结果，别一上来就 `reject` 把整个功能卡死。
+3. **Electron 版本有跨代差异**：1.56.0 是 Electron 33，1.57.0 及之后升到了 Electron 43.4.1。不要去依赖某个 Electron 小版本的怪癖或冷门行为。
+4. **文档里怎么写兼容范围**：统一写「支持黑盒语音 1.56.0 及以上」，不要写死「仅支持 1.xx.x」。如果某个小功能在低版本或高版本缺失，写明「该版本缺少某能力，已自动降级」即可。
+5. **官方更新客户端后怎么办**：如果官方只是原地小文件热修，主进程桥接会在下次启动时自动补回被覆盖的注入；如果官方整包替换了 `versions/<新版本>/` 目录，只需要重新运行一次安装器即可恢复 BHC。框架本身不需要改版本号上限，插件如果出问题只修对应的插件。
 
-- 频道内收藏/取消收藏他人语音包后，补发官方 `Refresh_User_Laughter`（与语音包平台收藏相同）
-- 监听 Vuex `SET_FAVORITE_VOICE_PACK_IDS`；不写死模块数字 ID，不伪造收藏协议
-- 左下角输入/输出设备菜单设备过多时限制高度、列表可滚动，按键说话和音量留在视口内
-- 官方 `comment/create` 在 query 补 web 同款 `_rnd`（HMAC，不改 body、不写死 webpack ID）
+---
 
-官方货架 `screen-share-danmaku`：
+## 绝对不要踩的红线
 
-- 屏幕共享画面上以弹幕显示当前房间文字消息（同一套 `SOCKET_SEND_MESSAGE` / `SOCKET_USER_IM_MESSAGE`）
-- 观众端只在官方 `screen_sharing_info.user_id`（正在观看）且 occupy 可见时挂弹幕；自己共享挂 `.cpt-screenshare-me-preview`；不挂到房间聊天主区。输入框挂官方 `.screen-share-operate`
-- 画中画时把弹幕合成进 PiP（Electron 走 canvas 流）；发送走官方发信通道，不伪造协议、不碰 RTC
+- **别改 `ELECTRON_ENV`**：把它改成 `local` 会让正式版客户端去拉本地调试前端，结果就是整窗灰屏。
+- **别 Proxy 或替换 `electron.BrowserWindow`**：容易和官方窗口管理、覆盖层或生命周期逻辑打架。
+- **别在 Webpack 模块未就绪时强行 `__webpack_require__`**：会把不完整的模块写死进缓存，导致官方设置弹窗打不开。也不要把模块数字 ID 写死成唯一入口。
+- **别 hook TRTC / 火山 RTC 音频管线**：语音底层非常敏感，乱 hook 轻则没声音重则闪退或被风控。
+- **别伪造服务端协议、破解付费/权限校验、或修改 Overlay DLL**。
+- **别把异常直接抛出去不管**：未捕获的异常可能会被官方的 Sentry 收集走。插件自己的逻辑务必包在 `try/catch` 里（`BHChat.on` / `BHChat.watch` 的回调框架已经帮你兜了一层，但异步逻辑还是要自己注意）。
 
-官方货架 `official-room-deco`：
+---
 
-- 设置页探测官方全员房间背景写接口；忽略客户端 `can_change_bg_pic` / `room_decorate`
-- 换图走官方 `uploadCustomFile({ source: 'room_deco_pic' })`，保存走官方 decorate `DC` → `POST /chatroom/v2/room/decorate`（按工厂源码探测 `DC` / `uploadCustomFile`，不写死 webpack 数字 ID）
-- 服务端仍可能拒绝；结果 JSON 打在设置页上
+## 从现有插件抄作业
 
-官方货架 `perf-tune`：
+想快速上手，最快的方式是去 [BetterHeyboxChat-plugins](https://github.com/BetterSomething/BetterHeyboxChat-plugins) 仓库直接复制 `custom-room-bg` 目录改着玩。不同场景也可以参考下面几个官方插件的做法：
 
-- 默认档 A：只在托盘闲置且不在语音/共享时归还工作集；只加 64MB 磁盘缓存
-- 高级档：进阶（可见闲置也压）、激进（2 分钟闲置、32MB 磁盘缓存）。不关硬件加速 / 覆盖层 / AI 降噪，不加 `--in-process-gpu`
-- 同一段闲置只归还一次工作集，轻回收只在进后台时做；官方缓存 `setLimit` 按工厂源码探测
-- 策略在插件；特权走 `BHChat.perf`
-- 右下角角标旁显示本应用工作集当前 / 本次最高 / 最低（`BHChat.perf.getMemory`）
-
-官方货架 `block-update`：
-
-- 阻断官方 `/chatroom/v2/settings/version/update/check`，检查失败则不弹更新窗
-- 开关写入 `betterheyboxchat/update-block.json`；main-bridge 用 session webRequest 取消该 API，IPC 只作兜底
-- 可调用 `BHChat.patch.ensure()` 立刻补回被热更新盖掉的 html / preload 注入
-- 跨代强制更新弹窗本身由**框架**补回「取消」，不依赖本插件；本插件负责下次启动不再检查更新
-
-官方货架 `export-credentials`：
-
-- 设置页一键导出当前 `heybox_id` / `pkey`、官方 API query 和 `api.xiaoheihe.cn` 会话 Cookie
-- 给独立脚本用；**不要**发给别人或提交仓库。插件本身不把凭据写入 `BHChat.storage`
-
-官方货架 `heybox-dev-mcp`：
-
-- 渲染进程开 `127.0.0.1` HTTP 桥，握手写 `{dataRoot}/heybox-dev-mcp.json`
-- Cursor 跑同目录 `mcp-server.mjs`；内置 env/vuex/storage 打码，`eval` 是裸执行
-- 不改 `ELECTRON_ENV`，不依赖 `--remote-debugging-port`
-
-复制插件仓里的 `custom-room-bg` 目录是最快的起步方式。
-
+- **`custom-room-bg`**：最标准的入门模板。展示了怎么用 `BHChat.watch` 盯住当前房间、怎么用 `registerPanel` 写配置表单，以及怎么在 `BHChat` 上挂插件自己的公开命令。
+- **`channel-tts`**：想读聊天室新消息、或者用浏览器自带语音合成（`speechSynthesis`）做播报，可以参考它怎么从官方 EventBus 订阅消息。
+- **`screen-share-danmaku`**：想往官方特定区域（如屏幕共享画面、操作栏）动态挂载悬浮层或画中画 UI，可以参考它的 DOM 挂载和状态判断方式。
+- **`perf-tune`**：想配合框架做内存和性能策略，可以参考它怎么把策略留在插件里、把特权操作交给 `BHChat.perf` 和状态栏显示。
+- **`block-update`**：想了解怎么配合主进程（`main-bridge.js`）拦截特定网络请求以及怎么在设置里触发 `BHChat.patch.ensure()`。
+- **`heybox-dev-mcp`**：想做本地开发辅助工具（本地 HTTP 桥接、读取脱敏状态等），可以参考它的架构方式。
