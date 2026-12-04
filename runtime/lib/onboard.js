@@ -55,39 +55,29 @@
 
   var RECOMMENDED = [
     {
-      id: 'heybox-bbs',
-      name: '社区功能补全',
-      usage: '左侧会多社区入口，电脑上也能刷帖',
-    },
-    {
-      id: 'screen-share-danmaku',
-      name: '屏幕共享增强',
-      usage: '开始共享后，操作栏会出现弹幕和 P2P/中转',
-    },
-    {
-      id: 'custom-room-bg',
-      name: '自定义房间背景',
-      usage: '进房间后可给自己换背景（仅自己看见）',
-    },
-    {
       id: 'misc-fix',
       name: '杂项修复',
       usage: '语音包收藏、设备列表、评论签名，装上即可',
     },
     {
+      id: 'block-update',
+      name: '屏蔽客户端更新',
+      usage: '不再弹出官方客户端更新',
+    },
+    {
+      id: 'heybox-bbs',
+      name: '社区功能补全',
+      usage: '左侧会多社区入口，电脑上也能刷帖',
+    },
+    {
       id: 'perf-tune',
-      name: '内存优化',
+      name: '性能优化',
       usage: '设置里三档，默认就能用',
     },
     {
       id: 'channel-tts',
       name: '频道文字消息 TTS',
       usage: '朗读当前正在看的频道里的新文字消息',
-    },
-    {
-      id: 'block-update',
-      name: '屏蔽客户端更新',
-      usage: '不再弹出官方客户端更新',
     },
   ];
 
@@ -859,7 +849,7 @@
       ]);
     } else if (step === 'pick-plugins') {
       appendParagraph(body, [
-        '我先帮你勾了几款大家常用的插件（社区主页、屏幕共享弹幕、自定义房间背景等）。不想要的可以直接点掉，想多装也可以自己勾。',
+        '我先帮你勾了几款大家常用的插件（杂项修复、阻断更新、社区功能补全、性能优化、文字消息 TTS）。不想要的可以直接点掉，想多装也可以自己勾。',
       ]);
     } else if (step === 'click-install') {
       appendParagraph(body, ['选好后点下面这个按钮就能开始安装，装完不会直接重启打断你。']);
